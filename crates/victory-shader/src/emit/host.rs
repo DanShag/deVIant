@@ -668,6 +668,17 @@ impl Host {
         d: &Draw,
         expansion: Option<&super::MeshExpansion>,
     ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_primitives(root, pso, d, (D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, 3), expansion)
+    }
+
+    pub fn draw_primitives(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Draw,
+        (topology, vertex_count): (D3D_PRIMITIVE_TOPOLOGY, u32),
+        expansion: Option<&super::MeshExpansion>,
+    ) -> Result<Vec<[f32; 4]>, String> {
         let dev = &self.device;
         let (w, h) = d.size;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
@@ -914,7 +925,7 @@ impl Host {
                 bottom: h as i32,
                 ..Default::default()
             }]);
-            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.IASetPrimitiveTopology(topology);
             if let Some(vb) = &vb {
                 list.IASetVertexBuffers(
                     0,
@@ -931,7 +942,7 @@ impl Host {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
             } else {
-                list.DrawInstanced(3, 1, 0, 0);
+                list.DrawInstanced(vertex_count, 1, 0, 0);
             }
             list.ResourceBarrier(&[transition(
                 &target,

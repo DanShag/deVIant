@@ -3141,6 +3141,64 @@ mod barycentric_tests {
 
     #[test]
     #[cfg(windows)]
+    fn triangle_strip_preserves_corner_values_and_winding() {
+        use super::host::{Draw, Host};
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+        };
+
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no hardware SM 6.6 device; triangle-strip draw skipped");
+            return;
+        };
+        let vs = interpolation_vertex_shader();
+        let ps = with_triangle_inputs(|| first_half_pixel(true));
+        let (root, pso) = host.pipeline(&vs, &ps).expect("triangle-input pipeline");
+        let corners = [
+            [-1.0, 1.0, 0.5, 1.0, 2.0, 0.0, 0.0, 0.0],
+            [-1.0, -1.0, 0.5, 1.0, 6.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 0.5, 1.0, 10.0, 0.0, 0.0, 0.0],
+            [1.0, -1.0, 0.5, 1.0, 18.0, 0.0, 0.0, 0.0],
+        ];
+        let draw = |indices: &[usize], topology| {
+            let vertices: Vec<_> = indices.iter().flat_map(|&i| corners[i]).collect();
+            host.draw_primitives(
+                &root,
+                &pso,
+                &Draw {
+                    roots: Vec::new(),
+                    textures: &[],
+                    samplers: &[],
+                    vertices: &vertices,
+                    stride: 32,
+                    size: (8, 8),
+                    mesh_groups: 0,
+                },
+                (topology, indices.len() as u32),
+                None,
+            )
+            .expect("draw with triangle inputs")
+        };
+        let strip = draw(&[0, 1, 2, 3], D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        // The odd triangle keeps vertex 1 first and swaps the other corners.
+        let list = draw(&[0, 1, 2, 1, 3, 2], D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        let reversed_corner = draw(&[0, 1, 2, 1, 2, 3], D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        assert!(list.iter().all(|p| p[0] > 0.0), "both triangles must draw");
+        assert!(list.iter().zip(&reversed_corner).any(|(a, b)| (a[0] - b[0]).abs() > 0.1));
+        for (n, (a, b)) in strip.iter().zip(&list).enumerate() {
+            assert!(
+                a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5),
+                "pixel {n}: strip {a:?}, list {b:?}"
+            );
+        }
+        eprintln!("triangle strip and list drew 64 matching samples on hardware");
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn first_half_values_render_on_hardware_and_warp() {
         use super::host::{Draw, Host};
         let _one = super::valu_tests::ONE_AT_A_TIME

@@ -15,7 +15,10 @@ use victory_shader::{ResourceType, RootType, UsedResource};
 
 use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -1507,9 +1510,9 @@ impl State {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
         }
-        if p.triangle_inputs && self.topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32 {
+        if p.triangle_inputs && !triangle_inputs_topology(self.topology) {
             let topology = self.topology;
-            once!(topology, "a barycentric fallback draw without triangle-list topology");
+            once!(topology, "a barycentric fallback draw without triangle topology");
             return false;
         }
         if p.rects && self.topology != RECTANGLES {
@@ -4848,7 +4851,7 @@ impl State {
         let matches_kind = match kind {
             DRAW | INDEXED => {
                 (self.topology != RECTANGLES || made_rects || p.rects) && !p.compute && !p.mesh
-                    && (!p.triangle_inputs || self.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32)
+                    && (!p.triangle_inputs || triangle_inputs_topology(self.topology))
             }
             MESH => !p.compute && p.mesh,
             DISPATCH => p.compute,
@@ -5611,6 +5614,15 @@ fn describe(view: Option<&View>) -> String {
 /// The console's own primitive topologies.
 const TRIANGLE_FAN: u32 = 6;
 const RECTANGLES: u32 = 17;
+
+fn triangle_inputs_topology(topology: u32) -> bool {
+    // The input assembler unwinds a strip before the geometry shader sees
+    // each triangle. It keeps the first vertex of each odd triangle first.
+    matches!(
+        D3D_PRIMITIVE_TOPOLOGY(topology as i32),
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST | D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+    )
+}
 const LINE_LOOP: u32 = 18;
 const QUADS: u32 = 19;
 const QUAD_STRIP: u32 = 20;
