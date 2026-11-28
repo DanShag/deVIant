@@ -392,6 +392,105 @@ pub(crate) fn dump_targets(frame: u64) {
     }
 }
 
+/// With `VICTORY_CAPTURE_DRAW` set to pixel shader hashes, reads back the
+/// single HDR target before and after matching draws in listed
+/// frames. The copies are on the draw's list, so they see its exact position
+/// in GPU order. The list keeps the buffers until its submission completes.
+pub(crate) struct DrawProbe {
+    texture: ID3D12Resource,
+    name: String,
+}
+
+impl DrawProbe {
+    pub(crate) fn request(hash: &str, resource: crate::object::This) -> Option<Self> {
+        use std::sync::{
+            OnceLock,
+            atomic::{AtomicU32, Ordering::Relaxed},
+        };
+        static HASHES: OnceLock<String> = OnceLock::new();
+        let hashes = HASHES.get_or_init(|| std::env::var("VICTORY_CAPTURE_DRAW").unwrap_or_default());
+        if hashes.is_empty() || !hashes.split(',').any(|item| item.trim() == hash) {
+            return None;
+        }
+        let frame = crate::queue::presented() + 1;
+        if !listed(frame) || folder().is_none() {
+            return None;
+        }
+        let texture = crate::resource::host_resource(resource)?;
+        // SAFETY: a live resource.
+        let desc = unsafe { texture.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.DepthOrArraySize != 1
+            || desc.MipLevels != 1
+            || desc.SampleDesc.Count != 1
+            || desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+        {
+            return None;
+        }
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let draw = NEXT.fetch_add(1, Relaxed);
+        (draw < 32).then(|| Self {
+            texture: texture.clone(),
+            name: format!("frame-{frame}-draw-{draw:02}-{hash}"),
+        })
+    }
+
+    pub(crate) fn record(&self, list: &crate::host::HostList, when: &str) -> Option<DrawSample> {
+        let host = crate::host::host()?;
+        let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        list.keep(&self.texture);
+        // SAFETY: prepare put this single-subresource texture in render-target
+        // state on this open list. Restore that state before the next command.
+        let captured = unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(&self.texture, target, copy)]);
+            let captured = read_back(&host.device, &list.list, &self.texture);
+            list.list.ResourceBarrier(&[crate::host::transition(&self.texture, copy, target)]);
+            captured
+        };
+        let (buffer, footprint) = captured?;
+        Some(DrawSample {
+            name: format!("{}-{when}", self.name),
+            buffer,
+            footprint,
+            saved: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
+pub(crate) struct DrawSample {
+    name: String,
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    saved: std::sync::atomic::AtomicBool,
+}
+
+impl DrawSample {
+    pub(crate) fn save(&self) {
+        if self.saved.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let f = self.footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let (w, h) = (f.Width as usize, f.Height as usize);
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the list has completed. The buffer contains the footprint
+        // used by the copy, and is kept until the list is reset.
+        unsafe {
+            if self.buffer.Map(0, None, Some(&mut data)).is_err() {
+                return;
+            }
+            if !data.is_null() {
+                let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
+                if let Some(rgba) = to_rgba(f.Format.0 as u32, w, h, pitch, rows) {
+                    save_as(&self.name, f.Width, f.Height, w * 4, false, &rgba);
+                }
+            }
+            self.buffer.Unmap(0, None);
+        }
+    }
+}
+
 fn dump_one(
     host: &crate::host::Host,
     texture: &ID3D12Resource,

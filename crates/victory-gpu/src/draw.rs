@@ -4443,12 +4443,13 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
             // SAFETY: an open list with everything set.
-            unsafe {
+            self.record_draw(list, pipeline, || unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
-            };
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            });
+            self.drew(list, pipeline);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -4549,12 +4550,13 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
             // SAFETY: an open list with everything set.
-            unsafe {
+            self.record_draw(list, pipeline, || unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            });
+            self.drew(list, pipeline);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -4566,6 +4568,29 @@ impl State {
 }
 
 impl State {
+    #[inline]
+    fn record_draw(&self, list: &HostList, pipeline: Option<&HostPipeline>, draw: impl FnOnce()) {
+        #[cfg(feature = "diagnostics")]
+        let probe = if let [target] = self.targets.as_slice()
+            && let Some(pixel) = pipeline.and_then(|p| p.stages.get(1))
+        {
+            crate::capture::DrawProbe::request(&pixel.shader.hash, *target as This)
+        } else {
+            None
+        };
+        #[cfg(feature = "diagnostics")]
+        if let Some(probe) = &probe {
+            list.capture_draw(probe, "before");
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (list, pipeline);
+        draw();
+        #[cfg(feature = "diagnostics")]
+        if let Some(probe) = &probe {
+            list.capture_draw(probe, "after");
+        }
+    }
+
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self, list: &HostList) {
@@ -5018,7 +5043,7 @@ impl State {
         };
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
-        unsafe {
+        self.record_draw(list, matches!(kind, DRAW | INDEXED).then_some(p), || unsafe {
             list.list.ExecuteIndirect(
                 &signature,
                 max,
@@ -5027,7 +5052,7 @@ impl State {
                 counter.as_ref().map(|(s, _)| &s.buffer),
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
-        };
+        });
         if kind == MESH {
             self.mesh_scissor(list, false);
         }

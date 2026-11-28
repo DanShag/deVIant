@@ -2364,6 +2364,9 @@ struct Deferred {
     /// Selected single-record indirect dispatches, read after their fence.
     #[cfg(feature = "diagnostics")]
     dispatch_args: Vec<indirects::DispatchArgs>,
+    /// Render targets sampled around selected draws, read after their fence.
+    #[cfg(feature = "diagnostics")]
+    draw_samples: Vec<crate::capture::DrawSample>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -3936,6 +3939,10 @@ fn read_backs(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     for args in &list.deferred().dispatch_args {
         args.log();
+    }
+    #[cfg(feature = "diagnostics")]
+    for sample in &list.deferred().draw_samples {
+        sample.save();
     }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
@@ -6971,6 +6978,13 @@ impl HostList {
     pub(crate) fn finish_dispatch_sample(&self, sample: indirects::DispatchArgs, src: &ID3D12Resource, at: u64) {
         sample.finish(&self.list, src, at);
         self.deferred().dispatch_args.push(sample);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn capture_draw(&self, probe: &crate::capture::DrawProbe, when: &str) {
+        if let Some(sample) = probe.record(self, when) {
+            self.deferred().draw_samples.push(sample);
+        }
     }
 
     #[cfg(feature = "diagnostics")]
