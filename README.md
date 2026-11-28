@@ -2,6 +2,8 @@
 
 **A different path to modern rendering on older hardware.**
 
+![deVIant — Still in the Game](docs/branding/banner.png)
+
 An experimental fork of [VIctory](https://github.com/Marvisak/VIctory), focused on mesh shader emulation, rendering accuracy, and performance on GPUs without native mesh shader support.
 
 ![Status](https://img.shields.io/badge/status-experimental-orange) ![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue) ![API](https://img.shields.io/badge/graphics-Direct3D%2012-blue) ![Language](https://img.shields.io/badge/language-Rust-orange) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
