@@ -108,8 +108,9 @@ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads,
 /// may do this way (each place read once, however many fills take it).
 const BETWEEN: u64 = 4 << 20;
 
-/// The most steps of a submission done this way.
-const MOST: usize = 12288;
+/// The most steps of a submission done this way. Multiple fills may name
+/// the same bytes, so this can exceed the number of places in `BETWEEN`.
+const MOST: usize = 32768;
 
 /// How a fill's bytes get where its list reads them, if the card brings
 /// them.
@@ -220,7 +221,9 @@ enum Does {
     /// A refresh of a host copy (named by its address).
     Refresh { shadow: usize, from: usize, to: usize },
     /// A copy that its list does on the card ([`place`]).
-    Placed { dst: usize, src: usize, len: usize },
+    Placed { dst: usize, src: usize, len: usize, mirror: bool },
+    /// A placed copy needs its CPU upload to observe a pending write.
+    WaitPlaced,
     /// Anything, anywhere.
     Run,
 }
@@ -269,6 +272,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
+            Does::WaitPlaced => return Err("a placed copy needs its CPU source"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
             Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
             _ => {}
@@ -312,7 +316,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
     for (p, d) in does.iter().enumerate() {
-        if let Does::Placed { dst, src, len } = *d
+        if let Does::Placed { dst, src, len, .. } = *d
             && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
         {
             let (to, from) = ((dst, dst + len), (src, src + len));
@@ -412,6 +416,27 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
     Ok(shadow)
 }
 
+/// A CPU fill of the whole destination after a placed copy would read the
+/// CPU mirror made by `Placed::prepare`: bytes from the copy's source at
+/// submission, after earlier flights landed. Read those bytes through their
+/// proven host copy in the preamble instead. The actual copy in the list
+/// retains its position and can still see writes within the current flight.
+fn mirrored_source(does: &[Does], list_start: usize, dst: usize, len: usize) -> Option<usize> {
+    let (i, src) = does[list_start..].iter().enumerate().rev().find_map(|(i, d)| match *d {
+        Does::Placed { dst: to, src, len: bytes, mirror: true } if (to, bytes) == (dst, len) => Some((list_start + i, src)),
+        _ => None,
+    })?;
+    let source = (src, src + len);
+    let dest = (dst, dst + len);
+    let writes = |d: &Does| match *d {
+        Does::Copy { dst, len, .. } | Does::Placed { dst, len, .. } => Some((dst, dst + len)),
+        _ => None,
+    };
+    let source_changed = does[..i].iter().filter_map(writes).any(|w| meet(w, source));
+    let mirror_changed = does[i + 1..].iter().filter_map(writes).any(|w| meet(w, source) || meet(w, dest));
+    (!source_changed && !mirror_changed).then_some(src)
+}
+
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
@@ -424,6 +449,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     // marked `asked` so `plan`/`cut_for` can split behind the placed copy.
     let mut placed_written: Vec<(usize, usize)> = Vec::new();
     for list in runs {
+        let list_start = does.len();
         for (i, step) in list.deferred().copies.iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
@@ -434,13 +460,16 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                         || touches(&placed_written, src, src + len)
                         || touches(&placed_written, dst, dst + len),
                 },
-                Step::Fill(_, src, len, to) => Does::Fill {
-                    src: *src,
-                    len: *len,
-                    asked: read_blocked(written, *src, *len)
-                        || touches(&placed_written, *src, *src + *len),
-                    to: to.is_some(),
-                },
+                Step::Fill(_, src, len, to) => {
+                    let depends_on_copy = touches(&placed_written, *src, *src + *len);
+                    let mirror = if depends_on_copy && to.is_some() { mirrored_source(&does, list_start, *src, *len) } else { None };
+                    Does::Fill {
+                        src: mirror.unwrap_or(*src),
+                        len: *len,
+                        asked: depends_on_copy || read_blocked(written, *src, *len),
+                        to: to.is_some(),
+                    }
+                }
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
                     Does::Read {
@@ -455,7 +484,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     asked: touches(written, at, at.saturating_add(len))
                         || touches(&placed_written, at, at.saturating_add(len)),
                 },
-                &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
+                &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: touches(&placed_written, from, to) },
                 Step::Refresh(shadow, at, len) => Does::Refresh {
                     shadow: Arc::as_ptr(shadow) as usize,
                     from: *at,
@@ -463,10 +492,16 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 },
                 Step::Run(_) => Does::Run,
                 Step::Placed(p) => {
-                    if matches!(p.waits(written), place::Waits::ForReaders) {
-                        join_ranges(&mut placed_written, [(p.dst, p.dst + p.len)]);
+                    let waits = p.waits(written);
+                    if matches!(waits, place::Waits::Yes) || p.reads_cpu() && touches(&placed_written, p.src, p.src + p.len) {
+                        Does::WaitPlaced
+                    } else {
+                        let pending = matches!(waits, place::Waits::ForReaders);
+                        if pending {
+                            join_ranges(&mut placed_written, [(p.dst, p.dst + p.len)]);
+                        }
+                        Does::Placed { dst: p.dst, src: p.src, len: p.len, mirror: pending && !p.reads_cpu() }
                     }
-                    Does::Placed { dst: p.dst, src: p.src, len: p.len }
                 }
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
@@ -524,11 +559,33 @@ type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefau
 
 /// Where the bytes of the fill that is `step` (its list by address, its place
 /// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
+fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<(FillTo, usize)> {
     let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
     match list.deferred().copies.get(step.1)? {
-        Step::Fill(_, _, _, to) => to.clone(),
+        Step::Fill(_, src, _, to) => Some((to.clone()?, *src)),
         _ => None,
+    }
+}
+
+/// A bounded sample of the exact copy and the step it keeps on the CPU.
+#[cfg(feature = "diagnostics")]
+fn trace_placed(does: &[Does], steps: &[(usize, usize)], behind: (usize, usize)) {
+    static FROM: OnceLock<Option<u64>> = OnceLock::new();
+    static NOTES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let from = FROM.get_or_init(|| std::env::var("VICTORY_TRACE_PLACED_FROM").ok()?.parse().ok());
+    let Some(from) = from else { return };
+    let frame = crate::queue::presented();
+    if frame >= *from && NOTES.fetch_add(1, Ordering::Relaxed) < 24 {
+        let (copy, step) = behind;
+        tracing::info!(
+            frame,
+            same_list = steps[copy].0 == steps[step].0,
+            copy_step = steps[copy].1,
+            reader_step = steps[step].1,
+            copy = ?does[copy],
+            reader = ?does[step],
+            "placed copy holds up a GPU fill or copy"
+        );
     }
 }
 
@@ -629,7 +686,7 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
-static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
@@ -705,7 +762,13 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let mut behind = None;
+        let chosen = plan(&does, stage(), placed_order(), &mut behind);
+        #[cfg(feature = "diagnostics")]
+        if let Some(behind) = behind {
+            trace_placed(&does, &steps, behind);
+        }
+        let chosen = chosen?;
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -728,6 +791,7 @@ impl Host {
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
         let mut end = 0u64;
+        let mut mirrored = 0;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -782,12 +846,15 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::RawSlot(heap, index)) => To::RawSlot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
-                    None => continue,
-                },
+                _ => {
+                    let Some((to, source)) = fill_to(runs, steps[i]) else { continue };
+                    mirrored += u64::from(source != src);
+                    match to {
+                        FillTo::Slot(heap, index) => To::Slot(heap, index),
+                        FillTo::RawSlot(heap, index) => To::RawSlot(heap, index),
+                        FillTo::Buffer(buffer) => To::Buffer(buffer),
+                    }
+                }
             };
             ops.push(Op {
                 from: (from, src),
@@ -873,6 +940,7 @@ impl Host {
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        DONE[4].fetch_add(mirrored, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
@@ -934,6 +1002,9 @@ pub(super) fn log(frames: f64) {
         d[2] / 1024.0,
         d[3],
     );
+    if d[4] > 0.0 {
+        tracing::info!("fills from placed copies' mirrored sources: {:.2} per frame", d[4]);
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -1043,7 +1114,7 @@ mod tests {
     /// bytes behind it, not of what did ahead of it.
     #[test]
     fn copies_at_their_place_stand_in_the_way_of_what_is_behind_them() {
-        let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
+        let placed = Does::Placed { dst: 2000, src: 3000, len: 64, mirror: false };
         let behind = |does: &[Does]| {
             let mut found = None;
             let refused = plan(does, 2, true, &mut found);
@@ -1060,6 +1131,25 @@ mod tests {
         assert_eq!(behind(&[placed, copy(3000, 5000, 8, true)]), Some((0, 1)));
         assert_eq!(behind(&[copy(2060, 5000, 8, true), placed]), None);
         assert_eq!(behind(&[placed, copy(2060, 5000, 8, true)]), Some((0, 1)));
+    }
+
+    #[test]
+    fn placed_fill_reads_the_mirrored_source_only_before_other_writes() {
+        let placed = Does::Placed { dst: 2000, src: 3000, len: 64, mirror: true };
+        assert_eq!(mirrored_source(&[placed], 0, 2000, 64), Some(3000));
+        assert_eq!(mirrored_source(&[placed], 1, 2000, 64), None);
+        assert_eq!(mirrored_source(&[placed], 0, 2004, 60), None);
+        let earlier = copy(2000, 4000, 64, false);
+        assert_eq!(mirrored_source(&[earlier, placed], 0, 2000, 64), Some(3000));
+        for at in [2000, 3000] {
+            let other = copy(at, 4000, 4, false);
+            assert_eq!(mirrored_source(&[placed, other], 0, 2000, 64), None);
+        }
+        let source_write = copy(3060, 4000, 8, false);
+        assert_eq!(mirrored_source(&[source_write, placed], 1, 2000, 64), None);
+        let redirected = fill(mirrored_source(&[placed], 0, 2000, 64).unwrap(), 64, true);
+        assert_eq!(planned(&[placed, redirected]), [(1, 0)]);
+        assert!(plan(&[placed, redirected, Does::WaitPlaced], 2, true, &mut None).is_err());
     }
 
     /// Whatever the steps, done level by level (in a level every read
@@ -1359,7 +1449,7 @@ mod tests {
         let src = 0x1000_0000usize;
         let len = 0x1e0usize;
         let does = [
-            Does::Placed { dst, src, len },
+            Does::Placed { dst, src, len, mirror: false },
             Does::Fill { src: dst, len, asked: true, to: true },
         ];
         let mut behind = None;
