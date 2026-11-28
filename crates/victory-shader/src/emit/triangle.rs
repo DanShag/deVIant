@@ -10,10 +10,20 @@ use crate::dxbc::{Container, FourCC};
 
 const WEIGHTS: &str = "VICTORYWEIGHTS";
 const CORNER: &str = "VICTORYCORNER";
+const PACKED_WEIGHTS: &str = "VICTORYPACKEDWEIGHTS";
+const PACKED_CORNER: &str = "VICTORYPACKEDCORNER";
 const REGISTERS: u32 = 32;
 
 thread_local! {
     static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn generated(e: &SigElement) -> bool {
+    matches!(e.name.as_str(), WEIGHTS | CORNER | PACKED_WEIGHTS | PACKED_CORNER)
+}
+
+fn packed(e: &SigElement) -> bool {
+    matches!(e.name.as_str(), PACKED_WEIGHTS | PACKED_CORNER)
 }
 
 /// Emit a pixel shader with additional ordinary triangle inputs instead of
@@ -58,11 +68,13 @@ fn extra_input(
     }
     let first = inputs
         .iter()
-        .filter(|e| e.name != WEIGHTS && e.name != CORNER)
+        .filter(|e| !generated(e))
         .filter_map(|e| e.row)
         .max()
         .map_or(0, |row| row + 1);
-    let (row, col) = (first..REGISTERS)
+    // A row beyond the host limit is only a temporary identity. The pixel
+    // shader packs these after all interpolation modes are known.
+    let (row, col) = (first..2 * REGISTERS)
         .find_map(|row| {
             let mut used = 0u8;
             for e in inputs.iter().filter(|e| e.row == Some(row)) {
@@ -91,6 +103,77 @@ fn extra_input(
     });
     Ok(id)
 }
+
+/// Repack an overflowing signature by interpolation mode. Element IDs used
+/// in `loadInput` stay in place. Only their registers, and the names of the
+/// generated elements that refer to those registers, change.
+pub(super) fn compact(inputs: &mut [SigElement]) -> Result<(), &'static str> {
+    if !inputs.iter().any(|e| e.row.is_some_and(|r| r >= REGISTERS)) {
+        return Ok(());
+    }
+    if !inputs.iter().any(generated)
+        || inputs.iter().any(|e| e.row.is_none() || !matches!(e.kind, 0 | 3 | 13) || e.interp == 0)
+    {
+        return Err("triangle inputs exceed the pixel shader's signature");
+    }
+    let mut corners = Vec::new();
+    for (id, e) in inputs.iter().enumerate().filter(|(_, e)| e.name == CORNER) {
+        let (base, col) = corner_source(inputs, e.index).ok_or("a triangle corner with no source pixel input")?;
+        corners.push((id, base, col, e.index % 2));
+    }
+    // Remove only the unread tail of an ordinary source element. Keep its
+    // ID and at least one component, and retain everything a corner reads.
+    let mut used: Vec<_> = inputs.iter().map(|e| e.usage).collect();
+    for &(_, base, col, _) in &corners {
+        used[base] |= 1 << col;
+    }
+    for (e, used) in inputs.iter_mut().zip(used) {
+        if e.kind == 0 && !generated(e) {
+            e.cols = e.cols.min((u8::BITS - used.leading_zeros()).max(1) as u8);
+        }
+    }
+    let mut order: Vec<_> = (0..inputs.len()).collect();
+    order.sort_by_key(|&id| {
+        let e = &inputs[id];
+        (e.kind != 3, e.interp, std::cmp::Reverse(e.cols))
+    });
+    let mut rows: Vec<(u8, u8)> = Vec::new();
+    for id in order {
+        let e = &mut inputs[id];
+        let row = rows.iter().position(|&(mode, cols)| mode == e.interp && cols + e.cols <= 4);
+        let row = match row {
+            Some(row) => row,
+            None if rows.len() < REGISTERS as usize => {
+                rows.push((e.interp, 0));
+                rows.len() - 1
+            }
+            None => return Err("triangle inputs exceed the pixel shader's signature"),
+        };
+        e.row = Some(row as u32);
+        e.col = rows[row].1;
+        rows[row].1 += e.cols;
+        if e.name == WEIGHTS {
+            e.name = PACKED_WEIGHTS.into();
+        }
+    }
+    for (id, base, col, corner) in corners {
+        let e = &inputs[base];
+        let channel = e.row.expect("compacted input") * 4 + u32::from(e.col + col);
+        inputs[id].name = PACKED_CORNER.into();
+        inputs[id].index = channel * 2 + corner;
+    }
+    Ok(())
+}
+
+fn corner_source(inputs: &[SigElement], index: u32) -> Option<(usize, u8)> {
+    let (row, col) = (index / 8, (index / 2 % 4) as u8);
+    let base = inputs.iter().position(|e| {
+        e.kind == 0 && !generated(e) && e.row == Some(row) && (e.col..e.col + e.cols).contains(&col)
+    })?;
+    Some((base, col - inputs[base].col))
+}
+
+
 
 pub(super) fn weights(inputs: &mut Vec<SigElement>, mode: u8) -> Result<usize, &'static str> {
     extra_input(inputs, WEIGHTS, u32::from(mode), mode, 9, 2)
@@ -123,20 +206,20 @@ fn sig(dxil: &[u8], part: FourCC) -> Result<Vec<SigElement>, ShaderError> {
 /// The geometry stage for a VS and a PS emitted with [`with_triangle_inputs`].
 /// An ordinary PS needs no additional stage.
 pub fn triangle_inputs_gs(vs: &[u8], ps: &[u8]) -> Result<Option<Vec<u8>>, ShaderError> {
-    let ps = sig(ps, FourCC::ISG1)?;
-    if !ps.iter().any(|e| e.name == WEIGHTS || e.name == CORNER) {
+    let mut pixel = sig(ps, FourCC::ISG1)?;
+    if !pixel.iter().any(generated) {
         return Ok(None);
+    }
+    if pixel.iter().any(packed) {
+        let c = Container::parse(ps)?;
+        let psv = c.part(FourCC::PSV0).ok_or(ShaderError::Malformed("no packed pixel interpolation data"))?;
+        super::signature_interpolation(psv.data, &mut pixel, false)?;
     }
     let mut inputs = sig(vs, FourCC::OSG1)?;
     if let Some(psv) = Container::parse(vs)?.part(FourCC::PSV0) {
         super::vertex_output_interpolation(psv.data, &mut inputs)?;
     }
-    build(inputs, &ps).map(Some)
-}
-
-#[cfg(all(windows, any(test, feature = "host")))]
-pub(super) fn generated(e: &SigElement) -> bool {
-    e.name == WEIGHTS || e.name == CORNER
+    build(inputs, &pixel).map(Some)
 }
 
 #[derive(Clone, Copy)]
@@ -149,6 +232,7 @@ enum Source {
 
 fn build(mut inputs: Vec<SigElement>, ps: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
+    let repacked = ps.iter().any(packed);
     if inputs.iter().any(|e| e.row.is_none())
         || !inputs
             .iter()
@@ -158,29 +242,26 @@ fn build(mut inputs: Vec<SigElement>, ps: &[SigElement]) -> Result<Vec<u8>, Shad
             "triangle inputs without a packed vertex signature and position",
         ));
     }
+    if repacked && inputs.iter().any(|e| !matches!(e.kind, 0 | 3)) {
+        return Err(unsupported("compacted triangle inputs with extra vertex system values"));
+    }
     for e in &mut inputs {
         e.usage = (1 << e.cols) - 1;
     }
-    let mut outputs = inputs.clone();
-    let mut sources: Vec<_> = (0..inputs.len()).map(Source::Vertex).collect();
+    let (mut outputs, mut sources) = if repacked {
+        (Vec::new(), Vec::new())
+    } else {
+        (inputs.clone(), (0..inputs.len()).map(Source::Vertex).collect())
+    };
     for e in ps {
         let (source, interp) = match e.name.as_str() {
-            WEIGHTS if (2..=7).contains(&e.index) && e.comp == 9 && e.cols == 2 => {
+            WEIGHTS | PACKED_WEIGHTS if (2..=7).contains(&e.index) && e.comp == 9 && e.cols == 2 => {
                 (Source::Weights, e.index as u8)
             }
-            CORNER if e.cols == 1 => {
-                let (row, col) = (e.index / 8, (e.index / 2 % 4) as u8);
-                let base = ps
-                    .iter()
-                    .find(|p| {
-                        p.kind == 0
-                            && p.name != WEIGHTS
-                            && p.name != CORNER
-                            && p.row == Some(row)
-                            && (p.col..p.col + p.cols).contains(&col)
-                    })
+            CORNER | PACKED_CORNER if e.cols == 1 => {
+                let (base, col) = corner_source(ps, e.index)
                     .ok_or_else(|| unsupported("a triangle corner with no source pixel input"))?;
-                let col = col - base.col;
+                let base = &ps[base];
                 let input = inputs
                     .iter()
                     .position(|v| {
@@ -202,7 +283,14 @@ fn build(mut inputs: Vec<SigElement>, ps: &[SigElement]) -> Result<Vec<u8>, Shad
                     1,
                 )
             }
-            WEIGHTS | CORNER => return Err(unsupported("an invalid triangle input")),
+            WEIGHTS | CORNER | PACKED_WEIGHTS | PACKED_CORNER => return Err(unsupported("an invalid triangle input")),
+            _ if repacked && matches!(e.kind, 0 | 3) => {
+                let input = inputs.iter().position(|v| {
+                    v.name.eq_ignore_ascii_case(&e.name) && v.index == e.index
+                        && v.kind == e.kind && v.comp == e.comp && v.cols >= e.cols
+                }).ok_or_else(|| unsupported("a compacted pixel input with no matching vertex output"))?;
+                (Source::Vertex(input), e.interp)
+            }
             _ if e.kind == 10 => (Source::Primitive, 1),
             _ => continue,
         };
@@ -222,6 +310,9 @@ fn build(mut inputs: Vec<SigElement>, ps: &[SigElement]) -> Result<Vec<u8>, Shad
             ..e.clone()
         });
         sources.push(source);
+    }
+    if !outputs.iter().any(|e| e.kind == 3) {
+        return Err(unsupported("triangle geometry output without a position"));
     }
     let mut s = Shader::new(false);
     s.geometry = Some(Geometry { max_vertices: 3 });

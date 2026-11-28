@@ -972,11 +972,18 @@ fn host_shader(stage: HwStage, res: &resource::Resources, l: lower::Lowered) -> 
 /// beside an integer can be explicitly constant, as can a float on its own.
 /// OSG1 supplies the physical rows and columns used to match both tables.
 fn vertex_output_interpolation(
-    mut data: &[u8],
+    data: &[u8],
     outputs: &mut [container::SigElement],
 ) -> Result<(), ShaderError> {
-    const TRUNCATED: ShaderError =
-        ShaderError::Malformed("truncated vertex pipeline validation data");
+    signature_interpolation(data, outputs, true)
+}
+
+fn signature_interpolation(
+    mut data: &[u8],
+    signature: &mut [container::SigElement],
+    vertex_outputs: bool,
+) -> Result<(), ShaderError> {
+    const TRUNCATED: ShaderError = ShaderError::Malformed("truncated pipeline validation data");
     fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8], ShaderError> {
         let (head, tail) = data.split_at_checked(len).ok_or(TRUNCATED)?;
         *data = tail;
@@ -989,7 +996,11 @@ fn vertex_output_interpolation(
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
     // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    if info.len() < 36 || info[24] != u8::from(vertex_outputs) {
+        return Ok(());
+    }
+    let (start, count) = if vertex_outputs { (info[28], info[29]) } else { (0, info[28]) };
+    if count == 0 {
         return Ok(());
     }
     let resources = size(&mut data)?;
@@ -1005,19 +1016,19 @@ fn vertex_output_interpolation(
     if stride < 16 {
         return Err(TRUNCATED);
     }
-    let count = usize::from(info[28]) + usize::from(info[29]);
-    let elements = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
-    for record in elements.chunks_exact(stride).skip(usize::from(info[28])) {
+    take(&mut data, usize::from(start).checked_mul(stride).ok_or(TRUNCATED)?)?;
+    let elements = take(&mut data, usize::from(count).checked_mul(stride).ok_or(TRUNCATED)?)?;
+    for record in elements.chunks_exact(stride) {
         let packed = record[10];
         if packed & 0x40 == 0 {
             continue;
         }
         if record[13] > 7 {
-            return Err(ShaderError::Malformed("invalid vertex output interpolation"));
+            return Err(ShaderError::Malformed("invalid signature interpolation"));
         }
         let first = u32::from(record[9]);
         let rows = first..first + u32::from(record[8]);
-        for output in outputs.iter_mut().filter(|e| {
+        for output in signature.iter_mut().filter(|e| {
             e.row.is_some_and(|r| rows.contains(&r))
                 && e.col == ((packed >> 4) & 3)
                 && e.cols == (packed & 15)
@@ -3035,6 +3046,11 @@ mod barycentric_tests {
     }
 
     fn first_half_pixel(paired: bool) -> HostShader {
+        let inputs = [element("TEXCOORD", 0, 0), element("SV_Position", 3, 1)];
+        first_half_pixel_with_inputs(paired, &inputs)
+    }
+
+    fn first_half_pixel_with_inputs(paired: bool, inputs: &[SigElement]) -> HostShader {
         let [e0, e1] = exp_mrt0(2);
         let mut words = vec![0xC808_0000]; // v_interp_p1_f32 v2, v0, attr0.x
         if paired {
@@ -3045,8 +3061,7 @@ mod barycentric_tests {
             ]);
         }
         words.extend([e0, e1, 0xBF81_0000]);
-        let inputs = [element("TEXCOORD", 0, 0), element("SV_Position", 3, 1)];
-        pixel_with_inputs(&words, PERSP_CENTER, &inputs).unwrap()
+        pixel_with_inputs(&words, PERSP_CENTER, inputs).unwrap()
     }
 
     #[cfg(windows)]
@@ -3103,28 +3118,41 @@ mod barycentric_tests {
 
         let vs = interpolation_vertex_shader();
         let ps = with_triangle_inputs(|| first_half_pixel(true));
+        // Position fills row 31 of a sparse signature, so the original
+        // placement of the corner values and weights would be refused.
+        let sparse = [element("TEXCOORD", 0, 0), element("SV_Position", 3, 31)];
+        let packed = with_triangle_inputs(|| first_half_pixel_with_inputs(true, &sparse));
+        let (_, packed_inputs) = parts(&packed);
+        assert!(packed_inputs.iter().any(|e| e.name == "VICTORYPACKEDCORNER"));
         assert!(!needs_barycentrics(&ps.dxil));
         validate(&ps);
-        let mut gs = triangle_inputs_gs(&vs.dxil, &ps.dxil).unwrap().unwrap();
+        validate(&packed);
         if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-            validator.validate(&mut gs).unwrap();
+            for ps in [&ps, &packed] {
+                let mut gs = triangle_inputs_gs(&vs.dxil, &ps.dxil).unwrap().unwrap();
+                validator.validate(&mut gs).unwrap();
+            }
         }
         let Ok(host) = Host::new(false) else {
             eprintln!("no hardware SM 6.6 device; triangle draw skipped");
             return;
         };
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let (root, pso) = host.pipeline(&vs, &ps).expect("triangle-input pipeline");
         // The same oversized triangle in screen space, with different clip W.
         let vertices = [
             -1.0, 1.0, 0.5, 1.0, 2.0, 0.0, 0.0, 0.0,
             -2.0, -6.0, 1.0, 2.0, 6.0, 0.0, 0.0, 0.0,
             12.0, 4.0, 2.0, 4.0, 10.0, 0.0, 0.0, 0.0,
         ];
-        let out = host.draw(&root, &pso, &Draw {
-            roots: Vec::new(), textures: &[], samplers: &[],
-            vertices: &vertices, stride: 32, size: (8, 8), mesh_groups: 0,
-        }).expect("draw with triangle inputs");
+        let draw = |ps: &HostShader| {
+            let (root, pso) = host.pipeline(&vs, ps).expect("triangle-input pipeline");
+            host.draw(&root, &pso, &Draw {
+                roots: Vec::new(), textures: &[], samplers: &[],
+                vertices: &vertices, stride: 32, size: (8, 8), mesh_groups: 0,
+            }).expect("draw with triangle inputs")
+        };
+        let out = draw(&ps);
+        assert_eq!(out, draw(&packed));
         for (n, texel) in out.iter().enumerate() {
             let y = (n / 8) as f32 / 16.0 + 0.5 / 16.0;
             let x = (n % 8) as f32 / 16.0 + 0.5 / 16.0;

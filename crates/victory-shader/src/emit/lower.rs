@@ -2466,6 +2466,10 @@ impl<'a> Lower<'a> {
             self.s.mesh = None;
             self.s.outputs.clear();
         }
+        if self.x.native.stage == HwStage::Ps && super::triangle::enabled() {
+            super::triangle::compact(&mut self.s.inputs)
+                .map_err(|what| Stop::Fail(ShaderError::Unsupported { offset: 0, what }))?;
+        }
         Ok(Lowered {
             wave_size,
             cmp_samplers,
