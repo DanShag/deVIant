@@ -440,6 +440,10 @@ fn mirrored_source(does: &[Does], list_start: usize, dst: usize, len: usize) -> 
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+    #[cfg(feature = "diagnostics")]
+    let mirror_fills = crate::ab::pick("VICTORY_MIRROR_PLACED_FILLS").unwrap_or(true);
+    #[cfg(not(feature = "diagnostics"))]
+    let mirror_fills = true;
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
@@ -462,7 +466,11 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 },
                 Step::Fill(_, src, len, to) => {
                     let depends_on_copy = touches(&placed_written, *src, *src + *len);
-                    let mirror = if depends_on_copy && to.is_some() { mirrored_source(&does, list_start, *src, *len) } else { None };
+                    let mirror = if mirror_fills && depends_on_copy && to.is_some() {
+                        mirrored_source(&does, list_start, *src, *len)
+                    } else {
+                        None
+                    };
                     Does::Fill {
                         src: mirror.unwrap_or(*src),
                         len: *len,

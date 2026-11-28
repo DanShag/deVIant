@@ -2400,7 +2400,13 @@ pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed
     if count == 0 {
         return;
     }
-    flush_mesh(this);
+    with_state(this, |list, state| {
+        state.flush_mesh_batch(list);
+        // The title has ended a section of dependent work. This still
+        // invalidates clamped indirect arguments when texture state
+        // transitions provide ordering without a global UAV barrier.
+        state.synced();
+    });
     if let Some(list) = host_list(this) {
         #[cfg(feature = "diagnostics")]
         if crate::copystat::barrier_test() & 1 != 0 {
@@ -2434,7 +2440,6 @@ pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
@@ -2775,6 +2780,32 @@ mod tests {
         assert_eq!(order, &[0, 1, 0, 1]);
 
         drop(parts);
+        assert_eq!(list_release(list), 0);
+        assert_eq!(allocator_release(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn filtered_barrier_still_retires_written_indirect_arguments() {
+        let Some(host) = crate::host::host() else { return };
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let (scratch, at) = host.upload_buffer(crate::indirect::batch::TABLE).unwrap();
+        with_state(list, |_, state| {
+            // SAFETY: `at` is the upload buffer's writable mapping.
+            unsafe { state.test_written_batch(scratch, at) };
+            assert!(state.test_has_batch());
+        });
+        barrier_groups_with_need(list, 1, BarrierNeed::None);
+        with_state(list, |host, state| {
+            assert!(!state.test_has_batch());
+            if barrier_filter() {
+                assert!(host.uav_dirty(), "no global UAV barrier was needed");
+            }
+        });
         assert_eq!(list_release(list), 0);
         assert_eq!(allocator_release(allocator), 0);
     }

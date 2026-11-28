@@ -393,7 +393,7 @@ pub(crate) fn dump_targets(frame: u64) {
 }
 
 /// With `VICTORY_CAPTURE_DRAW` set to pixel shader hashes, reads back the
-/// single HDR target before and after matching draws in listed
+/// first HDR target before and after matching draws in listed
 /// frames. The copies are on the draw's list, so they see its exact position
 /// in GPU order. The list keeps the buffers until its submission completes.
 pub(crate) struct DrawProbe {

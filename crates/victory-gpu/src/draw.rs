@@ -4571,7 +4571,7 @@ impl State {
     #[inline]
     fn record_draw(&self, list: &HostList, pipeline: Option<&HostPipeline>, draw: impl FnOnce()) {
         #[cfg(feature = "diagnostics")]
-        let probe = if let [target] = self.targets.as_slice()
+        let probe = if let Some(target) = self.targets.first()
             && let Some(pixel) = pipeline.and_then(|p| p.stages.get(1))
         {
             crate::capture::DrawProbe::request(&pixel.shader.hash, *target as This)
@@ -4624,6 +4624,21 @@ impl State {
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }
+    }
+
+    /// Seeds a written indirect batch for the enhanced-barrier tests.
+    /// SAFETY: `at` points into `scratch` to a writable table of `batch::TABLE` bytes.
+    #[cfg(test)]
+    pub(crate) unsafe fn test_written_batch(&mut self, scratch: ID3D12Resource, at: *mut u8) {
+        use crate::indirect::batch::{SOURCES, Table};
+        // SAFETY: the caller supplies the table storage.
+        let table = unsafe { Table::new(at, 0, [0; SOURCES]) };
+        self.batch = Some(Batch { table, scratch, wrote: true, mesh_scratch: None });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_has_batch(&self) -> bool {
+        self.batch.is_some()
     }
 
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
