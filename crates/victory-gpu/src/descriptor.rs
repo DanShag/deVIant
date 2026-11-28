@@ -294,7 +294,7 @@ impl Drop for SyncedHeaps {
 /// null, or went on showing what they showed before.
 /// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
 #[cfg(windows)]
-pub(crate) fn sync_heaps() {
+fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
         return;
@@ -1669,6 +1669,7 @@ mod tests {
             let source = elsewhere.as_mut_ptr() as u64;
             let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
             create_sampler(std::ptr::null(), &sampler, source);
+            assert!(!host.made(5));
             // SAFETY: the heap slot and source both hold 16 descriptor bytes.
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -1677,8 +1678,9 @@ mod tests {
                     16,
                 )
             };
-            assert!(!host.made(5));
-            sync_heaps();
+            // Another test may already have started the heap-sync worker.
+            // Wait for its round just as a real submission does.
+            drop(begin_sync_heaps());
             assert!(host.made(5));
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
