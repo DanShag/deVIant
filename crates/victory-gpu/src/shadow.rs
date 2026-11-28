@@ -2603,16 +2603,28 @@ mod piece_tests {
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
-    (a / PAGE..e.div_ceil(PAGE))
-        .filter(|&page| page >= base)
-        .filter(|&page| match copied.get(page - base) {
-            None => false,
-            Some(0) => true,
-            Some(&at) => written
-                .binary_search_by_key(&page, |&(p, _)| p)
-                .is_ok_and(|i| written[i].1 > at),
-        })
-        .collect()
+    let first = (a / PAGE).max(base);
+    let last = e.div_ceil(PAGE).min(base + copied.len());
+    if first >= last {
+        return Vec::new();
+    }
+    // Both sides are in page order. Seek once, then advance together even
+    // across pages that the copy has never taken.
+    let mut written = &written[written.partition_point(|&(page, _)| page < first)..];
+    let mut stale = Vec::new();
+    for (page, &at) in (first..last).zip(&copied[first - base..last - base]) {
+        let mut write = 0;
+        if let Some((&(p, stamp), rest)) = written.split_first()
+            && p == page
+        {
+            write = stamp;
+            written = rest;
+        }
+        if at == 0 || write > at {
+            stale.push(page);
+        }
+    }
+    stale
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
@@ -2734,6 +2746,27 @@ mod stale_tests {
         // Part of a page counts as the page; pages outside the copy do not.
         assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
         assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+    }
+
+    #[test]
+    fn ordered_write_stamps_match_independent_page_lookups() {
+        let base = 3;
+        let copied = [4, 0, 3, 2, 4];
+        let written = [(1, 6), (3, 4), (4, 1), (5, 4), (6, 1), (8, 6)];
+        let points = (1..=9).flat_map(|page| [page * PAGE, page * PAGE + 7]).collect::<Vec<_>>();
+        for (i, &from) in points.iter().enumerate() {
+            for &to in &points[i + 1..] {
+                let expected: Vec<_> = (from / PAGE..to.div_ceil(PAGE))
+                    .filter(|&page| {
+                        page >= base
+                            && copied.get(page - base).is_some_and(|&at| {
+                                at == 0 || written.iter().any(|&(p, write)| p == page && write > at)
+                            })
+                    })
+                    .collect();
+                assert_eq!(stale_pages_in(base, &copied, from, to, &written), expected, "{from}..{to}");
+            }
+        }
     }
 }
 
