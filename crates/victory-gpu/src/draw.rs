@@ -426,12 +426,11 @@ pub(crate) struct State {
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
     /// the host list that continues this one after a cut ([`State::replay`]):
-    /// whether a topology was set, the render target and depth handles, the
+    /// whether a topology was set, the resolved target views, the
     /// viewports, the scissors, the blend factor and the stencil reference.
     topology_set: bool,
-    target_handles: Vec<u64>,
-    depth_handle: u64,
-    targets_set: bool,
+    color_views: Vec<(Option<ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)>,
+    depth_view: Option<(ID3D12Resource, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
@@ -1196,23 +1195,24 @@ impl State {
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let cached = *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
             && self.host_targets.as_ref() == Some(&now);
-        // Update target handles for replay even on cache hit, and flush any open
-        // mesh wave BEFORE updating `self.targets`/`self.depth` so `flush_mesh_batch`
-        // transitions the wave's targets rather than the next pass's.
-        self.target_handles.clear();
-        self.target_handles.extend_from_slice(handles);
-        self.depth_handle = depth;
-        self.targets_set = true;
         if cached {
             return;
         }
+        // The open mesh wave still uses the previous targets.
         self.flush_mesh_batch(list);
         self.targets = new_targets;
         self.depth = new_depth;
         self.depth_state = new_depth_state;
         self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        self.color_views.clear();
+        self.color_views.extend(views.into_iter().map(|(texture, desc)| (texture.cloned(), desc)));
+        self.depth_view = dsv.map(|(texture, record)| (texture.clone(), record.depth_desc()));
+        self.bind_targets(list, host);
+    }
+
+    fn bind_targets(&self, list: &HostList, host: &crate::host::Host) {
+        let rtvs: Vec<_> = self.color_views.iter().map(|(texture, desc)| host.rtv(texture.as_ref(), desc.as_ref())).collect();
+        let dsv = self.depth_view.as_ref().map(|(texture, desc)| host.dsv(texture, desc.as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -1300,9 +1300,8 @@ impl State {
     /// draw anyway. The dynamic descriptor slots and the tables made in
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list is reset.
-    /// shortcut: the render target views are made again from the handles'
-    /// descriptors as they are now, not as they were when the title set
-    /// the targets (a descriptor rewritten in between names another view).
+    /// Recreate target views from the OM bind's snapshot because the title
+    /// may already have overwritten the slots.
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -1312,10 +1311,10 @@ impl State {
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
-        self.host_targets = None;
-        if self.targets_set {
-            let handles = std::mem::take(&mut self.target_handles);
-            self.set_targets(list, &handles, self.depth_handle);
+        if self.host_targets.is_some()
+            && let Some(host) = crate::host::host()
+        {
+            self.bind_targets(list, host);
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
@@ -5719,6 +5718,43 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn replay_preserves_a_bound_target_view_after_its_slot_is_overwritten() {
+        use super::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        };
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let list = host.new_list().unwrap();
+        let continuation = host.new_list().unwrap();
+        let mut descriptor = [0u64; 16];
+        let slot = descriptor.as_mut_ptr() as u64;
+        let null = std::ptr::null();
+        let target = D3D12_RTV_DIMENSION_TEXTURE2D.0 as u32;
+        let write = |format: DXGI_FORMAT| {
+            crate::descriptor::create_rtv(null, null, &[format.0 as u32, target, 0, 0, 0, 0], slot);
+        };
+
+        let mut state = State::default();
+        write(DXGI_FORMAT_R8G8B8A8_UNORM);
+        state.set_targets(&list, &[slot], 0);
+        let original = state.host_targets.clone().unwrap();
+        assert_eq!(original.0.len(), 1);
+        list.close();
+
+        write(DXGI_FORMAT_R16G16B16A16_FLOAT);
+        state.replay(&continuation);
+        assert_eq!(state.host_targets.as_ref(), Some(&original));
+        assert_eq!(state.color_views[0].1.unwrap().Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        state.set_targets(&continuation, &[slot], 0);
+        assert_ne!(state.host_targets.as_ref(), Some(&original));
+        assert_eq!(state.color_views[0].1.unwrap().Format, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        continuation.close();
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
