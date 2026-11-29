@@ -61,7 +61,7 @@ The goal is real rendered frames with correct geometry and lighting, not higher 
 
 | GPU family | Status |
 | --- | --- |
-| NVIDIA Pascal (GTX 10 series) | GTX 1070 tested; other models unverified |
+| NVIDIA Pascal (GTX 10 series) | GTX 1070 tested; GTX 1080 Ti (by ghnb90909) Median of 7.8 FPS, with artifacts, crashes after 5 minutes; other models unverified |
 | NVIDIA Maxwell (GTX 900 series) / Turing (GTX 16 series) | Not tested on this fork |
 | AMD RDNA 1 (RX 5000 series) | Compatibility target; not tested |
 | AMD Polaris / Vega | Unverified; hardware and driver limitations may apply |
