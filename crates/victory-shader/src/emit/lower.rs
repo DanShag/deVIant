@@ -311,9 +311,10 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
-    /// Element strides read from the host's table by heap slot
-    /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
-    strides: HashMap<(usize, Site, u8), V>,
+    /// Element strides read from the host's table by heap slot and SRV
+    /// slot ([`super::shader::SLOT_STRIDES`] / [`super::shader::SLOT_TABLE_STRIDES`]),
+    /// by block and descriptor load.
+    strides: HashMap<(usize, Site, u8, u8), V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -1131,6 +1132,12 @@ thread_local! {
 fn own_bits_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_TWIN_BIAS=0`: disable raw-twin byte bias from [`super::shader::SLOT_TABLE_STRIDES`].
+fn twin_bias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TWIN_BIAS").is_none_or(|v| v != "0"))
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
@@ -6275,6 +6282,7 @@ impl<'a> Lower<'a> {
             && src.leaves().iter().all(from_resource_heap)
         {
             let h = self.handle(site, src, false, (11, 0))?;
+            let addr = self.add_twin_bias(src, addr, (11, 0))?;
             if Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
@@ -6310,6 +6318,7 @@ impl<'a> Lower<'a> {
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
+            let addr = self.add_twin_bias(src, addr, (11, 0))?;
             let mut raw = Vec::new();
             let wide = Self::wide_loads();
             if wide {
@@ -6367,7 +6376,11 @@ impl<'a> Lower<'a> {
                     root = true;
                     h
                 }
-                None => self.handle(site, src, false, (11, 0))?,
+                None => {
+                    let h = self.handle(site, src, false, (11, 0))?;
+                    addr = self.add_twin_bias(src, addr, (11, 0))?;
+                    h
+                }
             };
             if Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
@@ -7665,29 +7678,9 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
-    /// The host's word for the buffer view `src` names: its stride and
-    /// format kind ([`super::shader::SLOT_STRIDES`] for `ResourceHeap`,
-    /// [`super::shader::SLOT_TABLE_STRIDES`] for `Table` when `allow_table`).
-    fn slot_word(&mut self, src: &Source, allow_table: bool) -> Result<Option<V>, Why> {
-        let Source::Loaded { load, first } = src else {
-            return Ok(None);
-        };
-        let srv_slot = match self
-            .scalar
-            .get(load)
-            .and_then(|a| self.x.native.layout.get(a.param))
-            .map(|p| p.root)
-        {
-            Some(RootType::ResourceHeap) => super::shader::SLOT_STRIDES,
-            Some(RootType::Table) if allow_table => super::shader::SLOT_TABLE_STRIDES,
-            _ => return Ok(None),
-        };
-        let key = (self.cur, *load, *first);
-        if let Some(&v) = self.strides.get(&key) {
-            return Ok(Some(v));
-        }
+    /// Reads a dword from `SLOT_STRIDES` / `SLOT_TABLE_STRIDES` (`srv_slot`) for `slot`.
+    fn load_stride_word(&mut self, slot: V, srv_slot: u8) -> V {
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -7709,9 +7702,103 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        let v = self.as_int(f);
+        self.as_int(f)
+    }
+
+    /// The host's word for the buffer view `src` names: its stride and
+    /// format kind ([`super::shader::SLOT_STRIDES`] for `ResourceHeap`,
+    /// [`super::shader::SLOT_TABLE_STRIDES`] for `Table` when `allow_table`).
+    fn slot_word(&mut self, src: &Source, allow_table: bool) -> Result<Option<V>, Why> {
+        let Source::Loaded { load, first } = src else {
+            return Ok(None);
+        };
+        let srv_slot = match self
+            .scalar
+            .get(load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .map(|p| p.root)
+        {
+            Some(RootType::ResourceHeap) => super::shader::SLOT_STRIDES,
+            Some(RootType::Table) if allow_table => super::shader::SLOT_TABLE_STRIDES,
+            _ => return Ok(None),
+        };
+        let key = (self.cur, *load, *first, srv_slot);
+        if let Some(&v) = self.strides.get(&key) {
+            return Ok(Some(v));
+        }
+        let slot = self.heap_index(*load, *first, false)?;
+        let v = self.load_stride_word(slot, srv_slot);
         self.strides.insert(key, v);
         Ok(Some(v))
+    }
+
+    /// Reads the packed stride/bias word for any heap/table descriptor source
+    /// handled by [`Self::raw_twin`].
+    fn slot_word_for(&mut self, src: &Source, srv_slot: u8) -> Result<V, Why> {
+        match src {
+            Source::Loaded { load, first } => {
+                let key = (self.cur, *load, *first, srv_slot);
+                if let Some(&v) = self.strides.get(&key) {
+                    return Ok(v);
+                }
+                let slot = self.heap_index(*load, *first, false)?;
+                let v = self.load_stride_word(slot, srv_slot);
+                self.strides.insert(key, v);
+                Ok(v)
+            }
+            Source::Phi { block, args } => {
+                let slot = self.descriptor_phi(*block, args, false, 8)?;
+                Ok(self.load_stride_word(slot, srv_slot))
+            }
+            Source::Select { .. }
+            | Source::Fetched { .. }
+            | Source::Lanes { .. }
+            | Source::LanePhi { .. } => {
+                let slot = self.lane_heap_index(src, false)?;
+                Ok(self.load_stride_word(slot, srv_slot))
+            }
+            _ => Err("untracked raw twin slot"),
+        }
+    }
+
+    /// Adds the host raw-twin residual byte offset (`0..15`, from
+    /// [`super::shader::SLOT_TABLE_STRIDES`]) when reading/writing through a
+    /// [`Self::raw_twin`] descriptor on NVIDIA/non-moved descriptors.
+    fn add_twin_bias(&mut self, src: &Source, off: V, props: (u32, u32)) -> Result<V, Why> {
+        const RAW: u32 = 11;
+        if !twin_bias_on() || super::shader::raw_views() == 0 || props.0 & 0xFF != RAW {
+            return Ok(off);
+        }
+        let leaves = src.leaves();
+        if leaves.is_empty() {
+            return Ok(off);
+        }
+        for leaf in leaves {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                return Ok(off);
+            };
+            match self
+                .scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .map(|p| p.root)
+            {
+                Some(RootType::ResourceHeap | RootType::Table) => {}
+                _ => return Ok(off),
+            }
+        }
+        let word = self.slot_word_for(src, super::shader::SLOT_TABLE_STRIDES)?;
+        let c = self.cur;
+        let shift = self.s.m.i32(super::shader::VIEW_TWIN_BIAS_SHIFT);
+        let shifted = self.s.m.bin(c, Bin::LShr, word, shift);
+        let mask15 = self.s.m.i32(0xF);
+        let bias = self.s.m.bin(c, Bin::And, shifted, mask15);
+        // Wrap guard: keep intentional OOB sentinel offsets (`>= u32::MAX - bias`) OOB.
+        let max_u32 = self.s.m.i32(u32::MAX);
+        let max_ok = self.s.m.bin(c, Bin::Sub, max_u32, bias);
+        let fits = self.s.m.cmp(c, pred::IULE, off, max_ok);
+        let biased = self.s.m.bin(c, Bin::Add, off, bias);
+        Ok(self.s.m.select(c, fits, biased, off))
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -11917,6 +12004,7 @@ impl<'a> Lower<'a> {
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
             let h = self.handle(site, src, false, (11 | u, 0))?;
+            let byte = self.add_twin_bias(src, byte, (11 | u, 0))?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -11998,6 +12086,7 @@ impl<'a> Lower<'a> {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
+                    let byte = self.add_twin_bias(src, byte, (11 | u, 0))?;
                     (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
                 }
                 Some(index) => {
@@ -12008,7 +12097,10 @@ impl<'a> Lower<'a> {
                     let h = self.handle(site, src, false, (12 | u, stride))?;
                     (h, [index, off, iu])
                 }
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+                None => {
+                    let off = self.add_twin_bias(src, off, (11 | u, 0))?;
+                    (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu])
+                }
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
@@ -12103,6 +12195,7 @@ impl<'a> Lower<'a> {
                     // A raw buffer (stride 1) written by index: the index is the byte.
                     Some(index) if used.is_some_and(|u| u.stride == 1) => {
                         let byte = self.s.m.bin(c, Bin::Add, index, off);
+                        let byte = self.add_twin_bias(src, byte, (11 | u, 0))?;
                         args.push(self.handle(site, src, false, (11 | u, 0))?);
                         args.extend([byte, iu]);
                     }
@@ -12115,6 +12208,7 @@ impl<'a> Lower<'a> {
                         args.extend([index, off]);
                     }
                     None => {
+                        let off = self.add_twin_bias(src, off, (11 | u, 0))?;
                         args.push(self.handle(site, src, false, (11 | u, 0))?);
                         args.extend([off, iu]);
                     }
@@ -12138,6 +12232,7 @@ impl<'a> Lower<'a> {
                 return Err("a typed-format load by index");
             }
             let h = self.handle(site, src, false, (11 | u, 0))?;
+            let off = self.add_twin_bias(src, off, (11 | u, 0))?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
@@ -12174,6 +12269,7 @@ impl<'a> Lower<'a> {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
+                    let byte = self.add_twin_bias(src, byte, (11 | u, 0))?;
                     let h = self.handle(site, src, false, (11 | u, 0))?;
                     self.s.op(
                         c,
@@ -12200,6 +12296,7 @@ impl<'a> Lower<'a> {
                     )
                 }
                 None => {
+                    let off = self.add_twin_bias(src, off, (11 | u, 0))?;
                     let h = self.handle(site, src, false, (11 | u, 0))?;
                     self.s.op(
                         c,

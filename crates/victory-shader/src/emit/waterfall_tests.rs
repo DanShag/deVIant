@@ -98,6 +98,17 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
 /// hardware GPU and on WARP (each skipped without a device) and returns,
 /// per one that ran, the UAV's 32 dwords.
 pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
+    let strides = vec![0u32; views.len().max(16)];
+    run_with_strides(shader, views, &strides)
+}
+
+/// Like [`run`], also binding `strides` for `SLOT_STRIDES` / `SLOT_TABLE_STRIDES`
+/// root SRVs when requested by `shader`.
+pub(super) fn run_with_strides(
+    shader: &HostShader,
+    views: &[View],
+    strides: &[u32],
+) -> Vec<(&'static str, Vec<u32>)> {
     let samplers = [D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -107,6 +118,15 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
         MaxLOD: f32::MAX,
         ..Default::default()
     }];
+    let mut root_views: Vec<(u8, u8)> = shader
+        .root_cbvs
+        .iter()
+        .map(|&r| (r, 0))
+        .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+        .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+        .collect();
+    root_views.sort_unstable();
+    root_views.dedup();
     let mut out = Vec::new();
     // One GPU test at a time, with the VALU tests: in parallel on the
     // hardware adapter and WARP the test process sometimes died of an
@@ -132,12 +152,24 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
             assert_eq!(u.root, RootType::Table, "{u:?}");
             ud[u.index as usize] = 0;
         }
+        let mut roots = vec![(0, Root::Constants(ud))];
+        for (pos, &(slot, kind)) in root_views.iter().enumerate() {
+            if kind == 1 && (slot == super::SLOT_STRIDES || slot == super::SLOT_TABLE_STRIDES) {
+                roots.push((
+                    1 + pos as u32,
+                    Root::View {
+                        srv: true,
+                        data: strides.to_vec(),
+                    },
+                ));
+            }
+        }
         let words = host
             .dispatch(
                 &root,
                 &pso,
                 &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
+                    roots,
                     views,
                     samplers: &samplers,
                     groups: [1, 1, 1],

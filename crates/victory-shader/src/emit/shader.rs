@@ -30,7 +30,12 @@ pub const SLOT_STRIDES: u8 = 255;
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 26) - 1;
+/// In a [`SLOT_STRIDES`] dword: byte offset (`0..15`) from the 16-byte-aligned
+/// raw twin base when the host cannot move a raw view descriptor in place.
+pub const VIEW_TWIN_BIAS_SHIFT: u32 = 26;
+/// Mask of the raw-twin byte bias bits inside [`SLOT_STRIDES`].
+pub const VIEW_TWIN_BIAS_MASK: u32 = 0xF << VIEW_TWIN_BIAS_SHIFT;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)

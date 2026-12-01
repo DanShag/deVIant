@@ -1198,7 +1198,21 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
 /// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`.
 fn view_stride_word(view: &View) -> u32 {
     let (stride, kind) = view_stride_and_kind(view);
-    stride.unwrap_or(0) | kind
+    (stride.unwrap_or(0) & victory_shader::emit::VIEW_STRIDE_BITS) | kind
+}
+
+/// Whether raw twins keep their 16-byte-aligned base descriptor and pass the
+/// residual `0..15` byte offset via [`victory_shader::emit::SLOT_STRIDES`] when
+/// `move_raw` cannot adjust the descriptor in place (`VICTORY_TWIN_BIAS=0` off).
+fn twin_bias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TWIN_BIAS").is_none_or(|v| v != "0"))
+}
+
+/// Inserts raw-twin byte bias (`0..15`) into a packed `SLOT_STRIDES` word.
+fn pack_stride_word(word: u32, twin_bias: u32) -> u32 {
+    use victory_shader::emit::{VIEW_TWIN_BIAS_MASK, VIEW_TWIN_BIAS_SHIFT};
+    (word & !VIEW_TWIN_BIAS_MASK) | ((twin_bias & 0xF) << VIEW_TWIN_BIAS_SHIFT)
 }
 
 #[cfg(test)]
@@ -2857,13 +2871,24 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
-        if kept.is_none() {
-            null_for(view, self.at(index));
-        }
+        let made = make_twinned(view, self.at(index), self.twin(index));
+        let (kept, bias) = match made {
+            Some((kept, bias)) => (Some(kept), bias),
+            None => {
+                null_for(view, self.at(index));
+                (None, 0)
+            }
+        };
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+        self.write_stride(
+            index,
+            if kept.is_some() {
+                pack_stride_word(view_stride_word(view), bias)
+            } else {
+                0
+            },
+        );
         self.keep(index, kept.flatten());
     }
 
@@ -2895,8 +2920,8 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                let stride_word = view_stride_word(&view);
+                let (kept, bias) = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let stride_word = pack_stride_word(view_stride_word(&view), bias);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -3376,16 +3401,22 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
-                None
+            let (kept, bias) = if later {
+                (None, 0)
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                match make_twinned(&view, self.at(index), self.twin(index)) {
+                    Some((kept, bias)) => (Some(kept), bias),
+                    None => (None, 0),
+                }
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
             if kept.is_some() || !self.sampler {
                 self.put(index);
+            }
+            if bias != 0 {
+                self.write_stride(index, pack_stride_word(view_stride_word(&view), bias));
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
@@ -3865,13 +3896,33 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
+/// Resolves an unaligned raw twin (`by > 0`): move AMD descriptor in place, or
+/// retain the 16-byte-aligned base descriptor and pass `by` via `SLOT_STRIDES`,
+/// or null the twin when disabled.
+fn resolve_twin_bias(twin: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, dwords: u32, by: u32) -> u32 {
+    if by == 0 {
+        return 0;
+    }
+    if staged(false, 1).is_some_and(|s| s.ptr == twin.ptr)
+        && move_raw(twin, start, dwords.saturating_mul(4), by)
+    {
+        return 0;
+    }
+    if twin_bias_on() && by < 16 {
+        return by;
+    }
+    TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    null_buffer_view(twin);
+    0
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
+) -> Option<(Kept, u32)> {
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
@@ -3940,6 +3991,7 @@ fn buffer_srv(
         host.device
             .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
     };
+    let mut twin_bias = 0u32;
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -3956,15 +4008,12 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
+            twin_bias = resolve_twin_bias(twin, start, count, by);
         } else {
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some((Some(shadow.buffer.clone()), twin_bias))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -3978,7 +4027,7 @@ fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
+) -> Option<(Kept, u32)> {
     let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
         // SAFETY: a buffer view's union member.
@@ -4063,6 +4112,7 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
+    let mut twin_bias = 0u32;
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -4080,15 +4130,12 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
+            twin_bias = resolve_twin_bias(twin, start, count, by);
         } else {
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some((Some(shadow.buffer.clone()), twin_bias))
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -4234,17 +4281,17 @@ fn constant_bytes(size: u32) -> u32 {
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
-    make_twinned(view, at, None)
+    make_twinned(view, at, None).map(|(kept, _)| kept)
 }
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
-/// have none).
+/// have none). Returns the kept resource and the `0..15` raw-twin byte bias.
 fn make_twinned(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
+) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -4288,7 +4335,7 @@ fn make_twinned(
                     device.CreateConstantBufferView(Some(&desc), twin);
                 }
             }
-            Some(Some(shadow.buffer.clone()))
+            Some((Some(shadow.buffer.clone()), 0))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -4361,7 +4408,7 @@ fn make_twinned(
                         at,
                     )
                 };
-                Some(Some(texture.clone()))
+                Some((Some(texture.clone()), 0))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
@@ -4423,7 +4470,7 @@ fn make_twinned(
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            Some((Some(texture.clone()), 0))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -4434,17 +4481,17 @@ fn make_twinned(
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some((None, 0))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some((None, 0))
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make(&view, at).map(|kept| (kept, 0));
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -5905,6 +5952,69 @@ mod tests {
         assert_eq!(read_stride(s0 + 3), 0);
         assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+    }
+
+    #[test]
+    fn pack_stride_word_preserves_kind_and_twin_bias() {
+        use victory_shader::emit::{
+            VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_TWIN_BIAS_MASK, VIEW_TWIN_BIAS_SHIFT,
+        };
+        let base = 24u32 | VIEW_INTEGER | VIEW_SIGNED;
+        for bias in [0u32, 4, 8, 12] {
+            let packed = pack_stride_word(base, bias);
+            assert_eq!(packed & VIEW_STRIDE_BITS, 24);
+            assert_eq!(packed & (VIEW_INTEGER | VIEW_SIGNED), VIEW_INTEGER | VIEW_SIGNED);
+            assert_eq!((packed & VIEW_TWIN_BIAS_MASK) >> VIEW_TWIN_BIAS_SHIFT, bias);
+        }
+    }
+
+    #[test]
+    fn unaligned_placed_twin_populates_bias_without_nulling() {
+        use victory_shader::emit::{VIEW_TWIN_BIAS_MASK, VIEW_TWIN_BIAS_SHIFT};
+        if host().is_none() {
+            return; // no host GPU
+        }
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let Some((_, _, data)) = heap.strides else {
+            panic!("view heap should allocate strides table");
+        };
+        let read_stride = |slot: u32| -> u32 {
+            // SAFETY: inside `SLOT_STRIDES_COUNT` mapping of `heap.strides`.
+            unsafe { *(data as *const u32).add(slot as usize) }
+        };
+        let memory = vec![0u64; 1 << 11];
+        let base = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let addr = base + 8; // 8 bytes past 16-byte alignment (`by = 8`)
+        let resource: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0u32; 16];
+        // Structured 24-byte SRV starting at +8 inside `base` shadow (no own shadow offset = 8, 8 % 24 != 0 hits shadow::exact,
+        // so use typed R32_UINT @ +8 inside a shadow registered at `base` to hit `off_elements == false` and `by == 8`).
+        let words = [42u32, 1, 5768, 0, 0, 0, 16, 0, 0, 0];
+        desc[..10].copy_from_slice(&words);
+        (desc[10], desc[11]) = (addr as u32, (addr >> 32) as u32);
+        let view = View::Placed(false, resource, desc);
+
+        // First make a full 16-byte-aligned view so `base` has a shared `Shadow`,
+        // then create a typed R32_UINT view at `base + 8` inside that shadow so
+        // `off_elements == false` and `twin_window` hits `by == 8`.
+        let mut base_desc = [0u32; 16];
+        base_desc[..10].copy_from_slice(&[42u32, 1, 5768, 0, 0, 0, 16, 0, 0, 0]);
+        (base_desc[10], base_desc[11]) = (base as u32, (base >> 32) as u32);
+        let seed_view = View::Placed(false, resource, base_desc);
+        let seed_slot = heap.dynamic(1).unwrap();
+        heap.make_at(seed_slot, &seed_view);
+
+        let slot = heap.dynamic(1).unwrap();
+        let before_nulls = TWINS[2].load(std::sync::atomic::Ordering::Relaxed);
+        heap.make_at(slot, &view);
+        let after_nulls = TWINS[2].load(std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(after_nulls, before_nulls, "unaligned twin must not increment TWINS[2]");
+        let bias = (read_stride(slot) & VIEW_TWIN_BIAS_MASK) >> VIEW_TWIN_BIAS_SHIFT;
+        // On NVIDIA `move_raw` is false so bias == 8; on AMD `move_raw` moves the descriptor so bias == 0.
+        assert!(bias == 8 || bias == 0, "unexpected twin bias {bias}");
     }
 }
 

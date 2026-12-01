@@ -369,3 +369,71 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
         assert_eq!(got[..2], [0, 6], "{label}");
     }
 }
+
+/// Raw-twin byte bias encoded in `SLOT_TABLE_STRIDES` shifts raw buffer
+/// accesses past unaligned twin bases for both `Table` and `ResourceHeap`
+/// without triggering a bindless `SLOT_STRIDES` sweep.
+#[test]
+fn raw_twin_applies_slot_bias_for_unaligned_views() {
+    let table_words = [
+        TABLE,
+        &[
+            0xF408_0201u32, // s_load_dwordx4 s[8:11], s[2:3], 0
+            0xFA00_0000,
+            0xE030_0004, // buffer_load_dword v5, off, s[8:11], 0 offset:4
+            0x8002_0500,
+            0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+            0xBE84_0380, // s_mov_b32 s4, 0
+        ],
+        STORE,
+    ]
+    .concat();
+    let heap_words = [
+        TABLE,
+        &[
+            0xBE86_0301, // s_mov_b32 s6, s1
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xBE8C_0380, // s_mov_b32 s12, 0
+            0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], s12
+            0x1800_0000,
+            0xE030_0004, // buffer_load_dword v5, off, s[8:11], 0 offset:4
+            0x8002_0500,
+            0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+            0xBE84_0380, // s_mov_b32 s4, 0
+        ],
+        STORE,
+    ]
+    .concat();
+    let (title, twin, texel) = (
+        [10u32, 20, 30, 40, 50, 60],
+        [10u32, 20, 30, 40, 50, 60],
+        [[0.0; 4]; 1],
+    );
+    let raw = |data| View::Buffer { data, stride: Stride::Raw };
+    let other = || View::Texture(1, 1, &texel);
+    let views = [raw(&title), other(), other(), other(), raw(&twin), other(), View::RawUav(2)];
+    let mut strides = vec![0u32; 16];
+    strides[0] = 8 << super::VIEW_TWIN_BIAS_SHIFT;
+
+    for (name, words, forbid_bindless) in [
+        ("table", table_words, true),
+        ("resource_heap", heap_words, false),
+    ] {
+        super::shader::RAW_VIEWS_HERE.set(Some(4));
+        let shader = build(&words, (4, 0)).expect("translates");
+        super::shader::RAW_VIEWS_HERE.set(None);
+        assert!(
+            shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
+            "{name}: should request SLOT_TABLE_STRIDES"
+        );
+        if forbid_bindless {
+            assert!(
+                !shader.root_srvs.contains(&super::SLOT_STRIDES),
+                "{name}: must not trigger bindless SLOT_STRIDES sweep"
+            );
+        }
+        for (label, got) in super::waterfall_tests::run_with_strides(&shader, &views, &strides) {
+            assert_eq!(got[..2], [0, 40], "{name}/{label}");
+        }
+    }
+}
