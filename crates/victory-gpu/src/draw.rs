@@ -3208,6 +3208,10 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written(list);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.maybe_ambient(list, p);
+    }
+
+    fn maybe_ambient(&mut self, list: &HostList, p: &HostPipeline) {
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
@@ -3220,7 +3224,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTION, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3252,11 +3256,12 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Reflection => REFLECTION,
         };
         let image = entry(ResourceType::Uav, at);
         let depth = match role {
             Role::Resolve => entry(ResourceType::Srv, DEPTH),
-            Role::Radiance | Role::Air => None,
+            Role::Radiance | Role::Air | Role::Reflection => None,
         };
         let Some((of, image)) = image.filter(|_| role != Role::Resolve || depth.is_some()) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -5112,6 +5117,7 @@ impl State {
         }
         if kind == DISPATCH {
             self.buffers_written(list);
+            self.maybe_ambient(list, p);
         } else {
             self.drew(list, Some(p));
         }
