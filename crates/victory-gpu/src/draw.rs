@@ -3540,9 +3540,13 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
-            && let Some(m) = &p.mesh_draw
-        {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            dropped(self.pipeline);
+            return;
+        };
+        if let Some(m) = &p.mesh_draw {
             if mesh_test() != 1 && mesh_kept(self.pipeline)
                 && self.draw_expanded(list, p, m, ExpandedWork::Direct(x))
             {
@@ -3552,6 +3556,15 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::pipeline::note_why("expanded direct mesh could not be drawn".to_owned());
             }
+            return;
+        }
+        if !can_native_mesh_dispatch(
+            p.mesh_draw.is_some(),
+            crate::host::host().is_some_and(|h| h.mesh_shaders()),
+        ) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            dropped(self.pipeline);
             return;
         }
         self.flush_mesh_batch(list);
@@ -5858,9 +5871,24 @@ mod tests {
     }
 }
 
+/// Native `DispatchMesh` requires a real mesh-shader pipeline (`!expanded`) on
+/// hardware with native mesh-shader support; expanded mesh pipelines bind a
+/// VS+GS+PS raster PSO and must never fall through to `DispatchMesh`.
+const fn can_native_mesh_dispatch(expanded: bool, host_mesh_shaders: bool) -> bool {
+    !expanded && host_mesh_shaders
+}
+
 #[cfg(test)]
 mod record_hash_tests {
-    use super::{Few, RecordHash};
+    use super::{can_native_mesh_dispatch, Few, RecordHash};
+
+    #[test]
+    fn expanded_mesh_pipelines_are_rejected_for_native_dispatch_mesh() {
+        assert!(!can_native_mesh_dispatch(true, true));
+        assert!(!can_native_mesh_dispatch(true, false));
+        assert!(!can_native_mesh_dispatch(false, false));
+        assert!(can_native_mesh_dispatch(false, true));
+    }
 
     #[test]
     fn a_few_things_are_kept_in_order_however_many() {
