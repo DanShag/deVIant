@@ -940,8 +940,67 @@ pub(crate) fn recent_levels() -> Vec<u8> {
     levels.iter().copied().collect()
 }
 
+/// Parses `VICTORY_PIX_CAPTURE_FRAME` (positive 1-based frame index; frame
+/// numbers `>= 2` bracket `[Present(N - 1)..Present(N)]` cleanly).
+pub(crate) fn parse_pix_capture_frame(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|s| s.trim().parse::<u64>().ok()).filter(|&n| n > 0)
+}
+
+fn pix_capture_target() -> Option<u64> {
+    static TARGET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TARGET.get_or_init(|| parse_pix_capture_frame(std::env::var("VICTORY_PIX_CAPTURE_FRAME").ok().as_deref()))
+}
+
+/// Triggers `IDXGraphicsAnalysis::BeginCapture` / `EndCapture` around the
+/// target host `Present` frame when `VICTORY_PIX_CAPTURE_FRAME` is set under
+/// `pixtool launch ... programmatic-capture`.
+pub(crate) fn pix_after_present(frame: u64) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use windows::Win32::Graphics::Dxgi::{DXGIGetDebugInterface1, IDXGraphicsAnalysis};
+
+    let Some(target) = pix_capture_target() else {
+        return;
+    };
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let state = STATE.load(Ordering::Relaxed);
+    if state == 2 {
+        return;
+    }
+    if state == 0 && frame.saturating_add(1) >= target {
+        if STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            // SAFETY: queries the PIX/DXGI graphics-analysis interface if loaded in-process.
+            if let Ok(ga) = unsafe { DXGIGetDebugInterface1::<IDXGraphicsAnalysis>(0) } {
+                tracing::info!(frame, target, "PIX programmatic capture BeginCapture");
+                // SAFETY: valid IDXGraphicsAnalysis COM interface.
+                unsafe { ga.BeginCapture() };
+            } else {
+                STATE.store(2, Ordering::Relaxed);
+                tracing::warn!(frame, target, "VICTORY_PIX_CAPTURE_FRAME set, but IDXGraphicsAnalysis is unavailable");
+            }
+        }
+    } else if state == 1
+        && frame >= target
+        && STATE.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    {
+        // SAFETY: queries the same active PIX/DXGI graphics-analysis interface to close capture.
+        if let Ok(ga) = unsafe { DXGIGetDebugInterface1::<IDXGraphicsAnalysis>(0) } {
+            // SAFETY: paired with BeginCapture above.
+            unsafe { ga.EndCapture() };
+            tracing::info!(frame, target, "PIX programmatic capture EndCapture");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pix_capture_frame_parses_positive_integers_only() {
+        assert_eq!(super::parse_pix_capture_frame(None), None);
+        assert_eq!(super::parse_pix_capture_frame(Some("")), None);
+        assert_eq!(super::parse_pix_capture_frame(Some("0")), None);
+        assert_eq!(super::parse_pix_capture_frame(Some("abc")), None);
+        assert_eq!(super::parse_pix_capture_frame(Some(" 1900 ")), Some(1900));
+    }
     #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);
