@@ -4567,6 +4567,37 @@ impl State {
 }
 
 impl State {
+    /// The color/depth blit binds a full-resolution color view and a smaller DSV.
+    /// Keep the viewport's coordinates and restrict rasterization to the valid area.
+    fn blit_scissor(&self, pipeline: &HostPipeline) -> Option<RECT> {
+        if pipeline.stages.get(1)?.shader.hash != "813a7ead7f09ebd7" {
+            return None;
+        }
+        let [(Some(color), color_view)] = self.color_views.as_slice() else { return None };
+        let (depth, depth_view) = self.depth_view.as_ref()?;
+        // SAFETY: inspect the mip field only for a 2D view and query live resources.
+        let (color, depth) = unsafe {
+            if color_view.as_ref().is_some_and(|v| {
+                v.ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2D || v.Anonymous.Texture2D.MipSlice != 0
+            }) || depth_view.as_ref().is_some_and(|v| {
+                v.ViewDimension != D3D12_DSV_DIMENSION_TEXTURE2D || v.Anonymous.Texture2D.MipSlice != 0
+            }) {
+                return None;
+            }
+            (color.GetDesc(), depth.GetDesc())
+        };
+        if color.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || depth.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || (color.Width, color.Height) == (depth.Width, depth.Height)
+        {
+            return None;
+        }
+        let [rect] = self.scissors.as_slice() else { return None };
+        let width = color.Width.min(depth.Width) as i32;
+        let height = color.Height.min(depth.Height) as i32;
+        clip_scissor(*rect, width, height)
+    }
+
     #[inline]
     fn record_draw(&self, list: &HostList, pipeline: Option<&HostPipeline>, draw: impl FnOnce()) {
         #[cfg(feature = "diagnostics")]
@@ -4581,9 +4612,14 @@ impl State {
         if let Some(probe) = &probe {
             list.capture_draw(probe, "before");
         }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = (list, pipeline);
+        let clip = pipeline.and_then(|p| self.blit_scissor(p));
+        if let Some(rect) = clip {
+            scissors(list, &[rect]);
+        }
         draw();
+        if clip.is_some() {
+            scissors(list, &self.scissors);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(probe) = &probe {
             list.capture_draw(probe, "after");
@@ -5677,6 +5713,16 @@ pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
+fn clip_scissor(rect: RECT, width: i32, height: i32) -> Option<RECT> {
+    let clipped = RECT {
+        left: rect.left.clamp(0, width),
+        right: rect.right.clamp(0, width),
+        top: rect.top.clamp(0, height),
+        bottom: rect.bottom.clamp(0, height),
+    };
+    (clipped != rect).then_some(clipped)
+}
+
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
     // SAFETY: an open list.
     unsafe { list.list.OMSetBlendFactor(factor) };
@@ -5718,6 +5764,22 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn mixed_blit_scissor_keeps_the_origin_and_clips_only_the_invalid_area() {
+        use super::{RECT, clip_scissor};
+        let scissors = RECT { left: 17, top: 11, right: 1920, bottom: 1080 };
+        assert_eq!(
+            clip_scissor(scissors, 1280, 720),
+            Some(RECT { left: 17, top: 11, right: 1280, bottom: 720 }),
+        );
+        assert_eq!(clip_scissor(scissors, 1920, 1080), None);
+        let outside = RECT { left: 1500, top: 0, right: 1920, bottom: 1080 };
+        assert_eq!(
+            clip_scissor(outside, 1280, 720),
+            Some(RECT { left: 1280, top: 0, right: 1280, bottom: 720 }),
+        );
+    }
 
     #[test]
     fn replay_preserves_a_bound_target_view_after_its_slot_is_overwritten() {
