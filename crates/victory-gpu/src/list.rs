@@ -2219,11 +2219,6 @@ pub(crate) fn barrier_keep_reasons() -> [u64; 6] {
     std::array::from_fn(|i| BARRIER_KEEP_REASONS[i].swap(0, Relaxed))
 }
 
-#[cfg(not(all(windows, feature = "diagnostics")))]
-pub(crate) fn barrier_keep_reasons() -> [u64; 6] {
-    [0; 6]
-}
-
 #[cfg(windows)]
 fn record_barrier_keep(reason: usize) {
     #[cfg(feature = "diagnostics")]
