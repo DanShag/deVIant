@@ -14,6 +14,7 @@ deVIant is a GPL-3.0-or-later fork of VIctory. It runs the Xbox Series X|S title
 - Treat every tracked file and commit message as public. Use relative source paths, environment variables, generic scene names and summarized measurements. Keep machine-specific paths and identifiers in ignored `.local/`. Put game files, captures, dumps, caches and raw logs outside the repository. See `docs/asset-policy.md` for asset restrictions and its explicit exceptions.
 - Keep `HANDOFF.md` and the scoped Basic Memory project current. At session start and after context compaction, consult recent activity, search and the current handoff. Before compaction and at verified milestones, record the goal, code, evidence, failed experiments and next verifiable step. Use the shared memory project for reusable rules only.
 - Use the source tree and `docs/architecture.md`. Verify title-build identities, offsets, data layouts, shader hashes and API contracts against a real build or source. Keep build-dependent values in one configuration, with an explicit unset state. Identify measured facts, reports and unknowns. Never invent results or treat compilation as visual verification.
+- Check the local `deviant-tools` collection whenever an existing tool could help. Use its telemetry, capture, profiling, or shader inspection workflows where applicable, and record the tool, run settings, and evidence in the handoff. Keep the tool outputs outside the repository.
 
 ## Runtime and verification
 
