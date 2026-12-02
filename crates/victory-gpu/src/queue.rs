@@ -969,7 +969,6 @@ extern "system" fn present(
     }
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
-        const COPY_SOURCE: u32 = 0x800;
         let base_res = if planes > 0
             // SAFETY: the title passes `planes` plane descriptions.
             && let Some(plane) = unsafe { plane_parameters.as_ref() }
@@ -981,29 +980,14 @@ extern "system" fn present(
         } else {
             None
         };
-        let take_copy = |resource: This| {
-            crate::resource::host_copy(resource).map(|copy| {
-                let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
-                crate::resource::host_transition(resource, state);
-                // (Lists not translated yet leave it in no state yet: the
-                // one it is in when its turn in the line comes.)
-                let state = if crate::list::thin::wanted() { u32::MAX } else { state };
-                (resource as usize, copy, state)
-            })
-        };
-        let texture = base_res.and_then(take_copy);
+        let texture = base_res.and_then(crate::resource::host_copy);
         let overlay = (planes > 1 && !plane_parameters.is_null())
             .then(|| overlay_resource(plane_parameters))
             .flatten()
             .filter(|&over_res| base_res != Some(over_res))
-            .and_then(take_copy);
-        let resource = texture.as_ref().map_or(0, |t| t.0);
-        behind::present(
-            this,
-            texture.map(|(_, copy, state)| (copy, state)),
-            overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource },
-        );
+            .and_then(crate::resource::host_copy);
+        let resource = base_res.map_or(0, |res| res as usize);
+        behind::present(this, texture, overlay, Shown { frame, resource });
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();

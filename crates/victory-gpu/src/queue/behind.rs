@@ -391,10 +391,10 @@ enum Job {
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
     /// A signal of the queue's.
     Signal(usize, u64),
-    /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
+    /// A frame is shown: the base texture and optional overlay plane.
     Present(
-        Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
-        Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+        Option<std::sync::Arc<crate::resource::HostTexture>>,
+        Option<std::sync::Arc<crate::resource::HostTexture>>,
         super::Shown,
     ),
 }
@@ -574,14 +574,10 @@ impl Work for Job {
                 }
             }
             Job::Present(texture, overlay, shown) => {
-                if let Some((texture, state)) = texture {
-                    // (Where its lists were not translated when the title
-                    // presented: the state they left it in.)
-                    let state = if state == u32::MAX { texture.state.load(Relaxed) } else { state };
-                    let over = overlay.as_ref().map(|(ov, ov_state)| {
-                        let st = if *ov_state == u32::MAX { ov.state.load(Relaxed) } else { *ov_state };
-                        (&ov.texture, st)
-                    });
+                if let Some(texture) = texture {
+                    // The preceding submissions in the line have set these states.
+                    let state = texture.state.load(Relaxed);
+                    let over = overlay.as_ref().map(|ov| (&ov.texture, ov.state.load(Relaxed)));
                     super::show_planes(&texture.texture, state, over, shown);
                 }
                 QUEUED.fetch_sub(1, Relaxed);
@@ -817,12 +813,11 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
     LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
 }
 
-/// A present on queue `this` of `texture`, in the state the lists recorded so
-/// far leave it in.
+/// A present on queue `this` after its preceding submissions.
 pub(super) fn present(
     this: This,
-    texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
-    overlay: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    texture: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    overlay: Option<std::sync::Arc<crate::resource::HostTexture>>,
     shown: super::Shown,
 ) {
     QUEUED.fetch_add(1, Relaxed);
