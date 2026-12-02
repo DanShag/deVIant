@@ -88,6 +88,9 @@
 *.7z
 *.rar
 
+# Local agent instructions
+/AGENTS.md
+
 # Editor / OS noise
 .vs/
 .idea/
