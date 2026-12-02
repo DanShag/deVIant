@@ -319,6 +319,17 @@ const CS_CASES: &[(&str, &str)] = &[
             outb.Store4(16 * n, uint4(uint(s), uint(s >> 32) ^ uint(u), uint(u >> 32), asuint(gr.x + gr.y * 3)));
         }"#,
     ),
+    (
+        "high multiply dwords",
+        r#"CS {
+            uint n = d.y * 16 + d.x;
+            uint a = raw.Load(4 * (n & 31)) ^ 0x80000000u;
+            uint b = raw.Load(4 * ((n * 7) & 31)) | 0x00ffffffu;
+            uint uh = uint((uint64_t(a) * uint64_t(b)) >> 32);
+            uint sh = uint((int64_t(int(a)) * int64_t(int(b))) >> 32);
+            outb.Store2(8 * n, uint2(uh, sh));
+        }"#,
+    ),
     // Comparison sampling at level 0 with an immediate comparison sampler.
     (
         "comparison sampling",

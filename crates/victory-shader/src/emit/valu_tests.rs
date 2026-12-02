@@ -263,6 +263,43 @@ fn run_cases_on(
 }
 
 #[test]
+fn mul_hi_returns_the_signed_or_unsigned_high_dword() {
+    let cases = [
+        [0, u32::MAX, 0, 0],
+        [u32::MAX, u32::MAX, 0, 0],
+        [0x8000_0000, 0x7fff_ffff, 0, 0],
+        [0x8000_0000, 0x8000_0000, 0, 0],
+        [0xa580_0000, 0x7a7f_ffff, 0, 0],
+        [0x00ff_ffff, 0xffff_fffe, 0, 0],
+        [0x1234_5678, 0x9abc_def0, 0, 0],
+    ];
+    for (body, signed, width) in [
+        ([sop2(0x35, 16, 0, 1), vop1(1, 0, sgpr(16))], false, 32),
+        ([sop2(0x36, 16, 0, 1), vop1(1, 0, sgpr(16))], true, 32),
+        (vop3(0x16a, 0, vgpr(1), vgpr(2), 0), false, 32),
+        (vop3(0x16c, 0, vgpr(1), vgpr(2), 0), true, 32),
+        (vop3(0x10c, 0, vgpr(1), vgpr(2), 0), false, 24),
+        (vop3(0x10a, 0, vgpr(1), vgpr(2), 0), true, 24),
+    ] {
+        let shader = build_valu_cs(&body);
+        let container = crate::dxbc::Container::parse(&shader.dxil).unwrap();
+        let features = container.part(crate::dxbc::FourCC::SFI0).unwrap().data;
+        assert_eq!(u64::from_le_bytes(features.try_into().unwrap()) & 0x8000, 0);
+        run_cases(&shader, &cases, |backend, i, [a, b, ..], got| {
+            let shift = 32 - width;
+            let expected = if signed {
+                let extend = |v: u32| i64::from(((v << shift) as i32) >> shift);
+                ((extend(a) * extend(b)) >> 32) as u32
+            } else {
+                let extend = |v: u32| u64::from((v << shift) >> shift);
+                ((extend(a) * extend(b)) >> 32) as u32
+            };
+            assert_eq!(got, expected, "{backend}, case {i}, instruction {body:x?}");
+        });
+    }
+}
+
+#[test]
 fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let pack_words = |opcode: u32| {
         [
