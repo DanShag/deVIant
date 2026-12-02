@@ -10,7 +10,7 @@ An experimental fork of [VIctory](https://github.com/Marvisak/VIctory), focused 
 
 DeVIant extends the existing Xbox Series compatibility layer with a portable graphics path for hardware that falls outside the native mesh shader requirements. The primary development target is NVIDIA Pascal, starting with the GeForce GTX 1070. This is a work in progress, not a finished PC port or a general-purpose emulator.
 
-> **Development snapshot — November 28, 2026.** The title can reach interactive 3D scenes on the GTX 1070, but rendering is incomplete, performance varies considerably, and crashes are still possible. The project is not yet suitable for normal play.
+> **Development snapshot — December 2, 2026.** The title reaches interactive 3D scenes on the GTX 1070. Recent runs verified fixes for a startup D3D12 resource-state error and one source of water artifacts. Rendering defects, variable frame times and occasional crashes still limit playability.
 
 ## Performance
 
@@ -27,7 +27,18 @@ DeVIant extends the existing Xbox Series compatibility layer with a portable gra
 | Frame generation | None added by DeVIant |
 | FSR 3.1 | Under investigation; not integrated |
 
-### Recorded gameplay benchmarks
+### December 2 GTX 1070 measurements
+
+Two 245-second indoor prologue runs used the Series S profile, a diagnostics build from `d21a588`, a warm pipeline cache and hardware rendering. Capture and the Debug Layer were disabled. The table uses consecutive Present intervals from seconds 190–240.
+
+| Submission settings | Median | p95 | Intervals over 200 ms |
+| --- | ---: | ---: | ---: |
+| Defaults | 119.81 ms | 169.90 ms | 4 |
+| Async submission and up to 8 parts joined | 110.97 ms | 149.88 ms | 0 |
+
+Both runs reached the time limit with zero recorded NVIDIA driver events. Median draw counts differed (5,042 and 4,449), so these runs leave the speedup for a matched scene unmeasured. Async submission and joining remain opt-in for this configuration.
+
+### Historical gameplay benchmarks
 
 Local development measurements on the system above, from November 27–28, 2026. These are selected diagnostic-build runs with the default graphics path, not independent benchmarks or minimum performance guarantees.
 
@@ -41,9 +52,9 @@ Local development measurements on the system above, from November 27–28, 2026.
 | Nov 27 / `192854` | Free-roam save — triangle-strip candidate, reached street | 205 s | 145.85 ms | 6.86 |
 | Nov 27 / `194334` | Free-roam save — submission-wait reference | 155 s | 148.55 ms | 6.73 |
 | Nov 28 / `060008` | Free-roam save — mirrored placed fills | 155 s | 120.15 ms | 8.32 |
-| Nov 28 / `062756` | Indoor prologue — latest completed default-path check | 245 s | 120.05 ms | 8.33 |
+| Nov 28 / `062756` | Indoor prologue — default-path check | 245 s | 120.05 ms | 8.33 |
 
-**How to read the table:** FPS equivalent is `1000 / median frame time`, rounded to two decimals. The frame-time statistic is the median of the final 12 reporting windows, not the average FPS or 1% low of the complete session. Runs may reach different positions even with identical input schedules, so differences do not necessarily measure an isolated optimization. The 10 FPS result is a historical observed result, not a claim of sustained 10 FPS in every scene. The latest completed indoor check is slower than that reference, and visual acceptance remains open.
+FPS equivalent is `1000 / median frame time`, rounded to two decimals. This historical table uses the median of the final 12 reporting windows. Scene progression differed across runs, and visual acceptance remains open.
 
 The free-roam optimization reduced the recorded late-window submission-wait median from 51.5 ms to 11.2 ms in two 155-second runs. The scene progression differed, so this is evidence of reduced waiting, not a controlled FPS uplift. Mesh expansion remains a major cost in instrumented GPU profiles.
 
@@ -77,17 +88,20 @@ Native mesh shader support is **not required for the experimental fallback path*
 - Indirect argument batching with up to eight input sources; zero recorded mesh-expansion overflow in the selected validation runs.
 - More precise resource lifetime and barrier handling, including retirement of stale clamped indirect arguments.
 - Reduced submission waits through guarded mirroring of eligible placed fills; experiments that produced visual regressions were rejected.
-- Ambient lighting fallback for indoor and shaded scenes, and correction of an unused depth-SRV binding. Selected Debug Layer runs eliminated the previously observed IDs 538 and 646; other warnings remain.
+- Async Present now reads resource state after the preceding submissions on its worker. Three GTX 1070 Debug Layer startup runs with async submission had zero occurrences of the previously reproducible error 538.
+- Corrected a water tile list that omitted selected tiles. Broad dark bands near the player were absent in follow-up exterior captures. Distant rectangular patches remain.
+- DXIL uses native high-word integer multiply for the affected lowering. The same 19,024 of 19,125 shaders from a recorded Wave32 translation set validated before and after the change. The frame-time effect is still unmeasured.
+- Ambient lighting fallback for indoor and shaded scenes, and correction of an unused depth-SRV binding.
 - Close-range hair and beard rendering observed in some recent captures; other hair cases still require validation.
-- Local GPU capture, replay, shader inspection and timing tools inherited from VIctory and extended for diagnosis.
+- Local GPU capture, replay, shader inspection and timing tools inherited from VIctory and extended for diagnosis. A programmatic PIX GPU capture on GTX 1070 also produced a readable event list with temporary storage on NVMe.
 
 Selected runs reported no `nvlddmkm` events, but that is not proof of crash-free gameplay or complete GPU correctness.
 
 ## Known issues
 
 - Incomplete rendering: certain mesh-pixel signatures, wave64 compute programs, and BVH/ray-tracing passes remain unsupported or skipped on the tested path.
-- LOD and texture streaming delays, intermittent missing geometry and stretched triangles.
-- Transient dark rectangular artifacts in some exterior/startup frames; confirmed in the scene HDR buffer before final composition.
+- LOD and texture streaming delays, intermittent missing geometry and stretched triangles. A window frame can disappear briefly in one indoor scene while the grille and exterior remain visible. The cause is still open.
+- Dark rectangles remain on distant water. Some exterior and startup artifacts are visible in the scene HDR buffer before final composition.
 - Dark smears, displaced patches and lighting inconsistencies in some indoor scenes.
 - Intermittent close-range hair defects, excessive reflections and occasional colored skin artifacts. Clean follow-up captures exist, but a reliable fix for every case has not been established.
 - The in-game phone may open with a blank screen and work after reopening.
@@ -199,6 +213,8 @@ These are existing settings, not a list of recommended overrides. Start with def
 | `VICTORY_MESH_EXPANSION=0` | Disable the portable mesh expansion path; diagnostic only on unsupported hardware |
 | `VICTORY_MESH_BATCH=0` | Disable mesh batching for A/B testing |
 | `VICTORY_INDIRECT_BATCH=0` | Disable indirect batching for A/B testing |
+| `VICTORY_ASYNC_SUBMIT=1` | Opt into preparing submissions on a worker when the queue supports it |
+| `VICTORY_JOIN_PARTS=8` | Allow up to eight submission parts to share resource preparation on the supported async path |
 | `VICTORY_AMBIENT=0.6` | Set the ambient estimate strength (current default when unset and applicable) |
 | `VICTORY_PIPELINE_BOOK=1` | Record pipeline information for warming |
 | `VICTORY_D3D12_DEBUG=1` | Enable D3D12 Debug Layer (diagnostics build) |
@@ -228,7 +244,8 @@ Before submitting changes, run the applicable workspace checks:
 
 ```powershell
 cargo check --workspace --locked
-cargo clippy --workspace --all-targets --all-features --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --locked
 cargo xtask policy
 ```
