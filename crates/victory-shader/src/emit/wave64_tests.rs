@@ -697,6 +697,64 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
     eprintln!("ran on the hardware device: the inner test's SCC for every lane once some lane is inside");
 }
 
+#[test]
+fn wide_compaction_uses_the_first_active_lanes_atomic_result() {
+    // Each group compacts lanes at or above s0. Its first active lane
+    // reserves the range; each lane stores its index at its rank in it.
+    let native = native(&[
+        0xbe8c_047e, // s_mov_b64 s[12:13], exec
+        0xd4d6_007e, 0x0000_0100, // v_cmpx_ge_u32 exec, v0, s0
+        0xbf88_0019, // s_cbranch_execz done
+        0xbe8e_047e, // s_mov_b64 s[14:15], exec
+        0xbe86_147e, // s_ff1_i32_b64 s6, exec
+        0x7e0a_0280, // v_mov_b32 v5, 0
+        0xd492_007e, 0x0002_0006, // v_cmpx_eq_i32 exec, s6, v0
+        0xbf88_0004, // s_cbranch_execz restore
+        0xbe87_100e, // s_bcnt1_i32_b64 s7, s[14:15]
+        0x7e0a_0207, // v_mov_b32 v5, s7
+        0xe0c8_4000, 0x8002_0500, // buffer_atomic_add v5, off, s[8:11], 0 glc
+        0xbf80_0000, // restore:
+        0xbefe_040e, // s_mov_b64 exec, s[14:15]
+        0xd765_0001, 0x0001_007e, // v_mbcnt_lo_u32_b32 v1, exec_lo, 0
+        0x7e0e_0505, // v_readfirstlane_b32 s7, v5
+        0xd766_0001, 0x0002_027f, // v_mbcnt_hi_u32_b32 v1, exec_hi, v1
+        0xd525_0001, 0x0002_0207, // v_add_nc_u32 v1, s7, v1
+        0xd525_0001, 0x0002_0281, // v_add_nc_u32 v1, 1, v1
+        0xd51a_0001, 0x0002_0282, // v_lshlrev_b32 v1, 2, v1
+        0xe070_1000, 0x8002_0001, // buffer_store_dword v0, v1, s[8:11], 0 offen
+        0xbf80_0000, // done:
+        0xbefe_040c, // s_mov_b64 exec, s[12:13]
+    ]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let container = crate::dxbc::Container { digest: super::WATER_TILE_LIST, version: (1, 0), parts: Vec::new() };
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let emitted = super::widen(&container, &native, &p, false, false);
+    lower::TEST_HOST_WAVE.set(was);
+    let (shader, wave) = emitted.expect("widen the compaction");
+    assert_eq!(wave, Some(32));
+    if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        validator.validate(&mut shader.dxil.clone()).expect("validate the compaction DXIL");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let (root, pso) = host.compute_pipeline(&shader).expect("create the compaction pipeline");
+    for first in [0u32, 1, 31, 32, 43, 63, 64] {
+        let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+        let min_lane = shader.user_data.iter().find(|u| u.root == RootType::Constants && u.slot == 0 && u.dword == 0).unwrap();
+        constants[min_lane.index as usize] = first;
+        let data = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(constants))],
+            views: &[View::RawUav(129)], samplers: &[], groups: [2, 1, 1],
+        }).expect("dispatch the compaction");
+        let expected: Vec<_> = (first..64).flat_map(|lane| [lane, lane]).collect();
+        assert_eq!(data[0][0] as usize, expected.len(), "first lane {first}");
+        let mut lanes = data[0][1..][..expected.len()].to_vec();
+        lanes.sort_unstable();
+        assert_eq!(lanes, expected, "first lane {first}");
+    }
+    eprintln!("ran the compaction on hardware with active lanes in either half");
+}
+
 /// A dispatch counted in threads: of the last group only the lanes below the
 /// count store (after DexNom/VIctory bc3cd4b0).
 #[test]

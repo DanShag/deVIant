@@ -448,6 +448,11 @@ fn with_program<T>(container: &[u8], run: impl FnOnce(
     run(&c, &native, &p, &st, &io, &res)
 }
 
+// Container digest of the water tile list builder (1aa247ed3653b616).
+const WATER_TILE_LIST: [u8; 16] = [
+    0xf5, 0xd1, 0x0c, 0xde, 0x74, 0x33, 0x37, 0x82, 0xf3, 0x0f, 0x9b, 0xb5, 0x56, 0xc0, 0x73, 0xd4,
+];
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -484,6 +489,15 @@ pub fn emit(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        // The tiled water list builder allocates a range from one lane's
+        // atomic result. Keep its EXEC skips and take those branches wave-wide.
+        if c.digest == WATER_TILE_LIST && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") {
+            let again = widen(c, native, p, why, false);
+            report("water list builder with EXEC skips", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
