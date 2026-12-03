@@ -2095,6 +2095,111 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     }
 }
 
+fn nvidia_card() -> bool {
+    use windows::Win32::Graphics::Dxgi::*;
+    let Ok(host) = Host::new(false) else { return false };
+    // SAFETY: plain DXGI adapter query.
+    unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .is_ok_and(|d| d.VendorId == 0x10DE)
+    }
+}
+
+#[test]
+fn portable_rdna_float_forms_match_spelled_out() {
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
+    let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
+    let bodies: [(&str, Vec<u32>, bool); 9] = [
+        ("med3 0 1", vop3(0x157, 0, a, 128, ONE).to_vec(), true),
+        ("med3 1 0", vop3(0x157, 0, ONE, a, 128).to_vec(), true),
+        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), true),
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), false),
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), false),
+        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), false),
+        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), false),
+        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), false),
+        ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), false),
+    ];
+    let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    let portable = super::rdna::LEGACY | super::rdna::MED3;
+    for (name, body, exact) in bodies {
+        let mut shaders = Vec::new();
+        for bits in [0, portable] {
+            lower::TEST_RDNA.set(Some(bits));
+            let shader = build_valu_cs(&body);
+            lower::TEST_RDNA.set(None);
+            shaders.push(shader);
+        }
+        assert_ne!(shaders[0].dxil, shaders[1].dxil, "{name}: written alike");
+        let mut by_backend: [std::collections::HashMap<String, Vec<u32>>; 2] = Default::default();
+        for (idx, shader) in shaders.iter().enumerate() {
+            run_cases(shader, &cases, |backend, _, _, r| {
+                by_backend[idx].entry(backend.to_owned()).or_default().push(r);
+            });
+        }
+        for (backend, was_all) in &by_backend[0] {
+            let is_all = &by_backend[1][backend];
+            for (case, (&was, &is)) in cases.iter().zip(was_all.iter().zip(is_all)) {
+                let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+                let same = was == is || x.is_nan() && y.is_nan() || !exact && x == 0.0 && y == 0.0;
+                assert!(same, "{backend} {name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
+            }
+        }
+    }
+}
+
+#[test]
+fn nvidia_max_min_matches_spelled_out() {
+    if !nvidia_card() {
+        eprintln!("no NVIDIA card; skipped");
+        return;
+    }
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let bodies: [(&str, Vec<u32>); 4] = [
+        ("max", vop3(0x110, 0, a, b, 0).to_vec()),
+        ("min", vop3(0x10F, 0, a, b, 0).to_vec()),
+        ("max3", vop3(0x154, 0, a, b, c).to_vec()),
+        ("min3", vop3(0x151, 0, a, b, c).to_vec()),
+    ];
+    let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    for (name, body) in bodies {
+        let mut got: [Vec<u32>; 2] = Default::default();
+        let mut dxils = Vec::new();
+        for (idx, bits) in [0, super::rdna::MAX_MIN].into_iter().enumerate() {
+            lower::TEST_RDNA.set(Some(bits));
+            let shader = build_valu_cs(&body);
+            lower::TEST_RDNA.set(None);
+            dxils.push(shader.dxil.clone());
+            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| got[idx].push(r));
+        }
+        assert_ne!(dxils[0], dxils[1], "{name}: written alike");
+        for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
+            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+            let same = was == is || x.is_nan() && y.is_nan();
+            assert!(same, "nvidia {name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
+        }
+    }
+}
+
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
 const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
     [

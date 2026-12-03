@@ -1154,11 +1154,18 @@ pub fn host_settings() -> [u32; 5] {
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
 /// ([`super::rdna_float`]).
 pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tells the translator that the host's shaders run on NVIDIA hardware
+/// ([`super::rdna::NVIDIA`]).
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -1167,13 +1174,29 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+pub(super) fn resolve_host_rdna(explicit: Option<u32>, rdna: bool, nvidia: bool) -> u32 {
+    if let Some(bits) = explicit {
+        bits
+    } else if rdna {
+        super::rdna::ALL
+    } else if nvidia {
+        super::rdna::NVIDIA
+    } else {
+        super::rdna::PORTABLE
+    }
+}
+
 /// The bits of [`super::rdna`] that count on this host.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    resolve_host_rdna(
+        super::rdna_float_explicit(),
+        HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed),
+        HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// The refusal of a first half of an interpolation whose result is read

@@ -120,7 +120,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
 pub use mesh_expand::{MeshExpansion, SLOT_MESH_DATA};
 pub use rect::rect_list_gs;
 pub use triangle::{needs_barycentrics, triangle_inputs_gs, with_triangle_inputs};
@@ -210,15 +210,14 @@ pub fn builder_bounds() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass but the last one below (63).
+/// - unset: every pass (`127`).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
 ///   says about its condition, 16 one read for one place within a block,
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
-///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   64 the dwords of one console load read by one call for every four.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -227,12 +226,12 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
-/// On a host whose shaders run on the console's own kind of hardware (AMD
-/// RDNA, [`set_host_rdna`]): which of the console's float instructions are
-/// written as the one host operation the driver makes the same instruction
-/// of, instead of spelled out in operations every host agrees on.
-/// `VICTORY_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
-/// of them when it is unset, `0` none. Nothing on other hosts.
+/// Which of the console's float instructions are written as native host
+/// operations instead of spelled out in portable operations every host agrees
+/// on: all of [`rdna`] on AMD RDNA ([`set_host_rdna`]), [`rdna::NVIDIA`] on
+/// NVIDIA GPUs ([`set_host_nvidia`]), and [`rdna::PORTABLE`] elsewhere.
+/// `VICTORY_RDNA_FLOAT`: an explicit set of [`rdna`]'s bits (decimal or `0x`
+/// hex) that overrides the host default on any adapter (`0` disables all).
 ///
 /// Measured on an RX 7900 XTX (a frame of the yard, replayed turn by turn with
 /// and without): the title's dispatches and draws 18.4 -> 17.6 ms, 0.4 of it
@@ -243,10 +242,25 @@ pub fn shader_opt() -> u32 {
 /// Part of the translation: the shader cache keys on it ([`host_settings`]).
 pub fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| {
+    *BITS.get_or_init(|| rdna_float_explicit().unwrap_or(rdna::ALL))
+}
+
+/// Explicit `VICTORY_RDNA_FLOAT` override if set and non-empty in the environment.
+pub(super) fn rdna_float_explicit() -> Option<u32> {
+    static EXPLICIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *EXPLICIT.get_or_init(|| {
         let value = std::env::var("VICTORY_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
+        parse_explicit_set(value.as_deref(), rdna::ALL)
     })
+}
+
+fn parse_explicit_set(value: Option<&str>, all: u32) -> Option<u32> {
+    let trimmed = value.map(str::trim).filter(|v| !v.is_empty())?;
+    let parsed = match trimmed.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => trimmed.parse().ok(),
+    }?;
+    Some(parsed & all)
 }
 
 /// The bits of [`rdna_float`].
@@ -263,19 +277,12 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
+    /// Bits proved bit-exact (up to zero sign on `mul_legacy`) on WARP and
+    /// tested hardware.
+    pub const PORTABLE: u32 = LEGACY | MED3;
+    /// Bits proved bit-exact on NVIDIA hardware (FMax/FMin orders -0 below +0).
+    pub const NVIDIA: u32 = MAX_MIN | LEGACY | MED3;
     pub const ALL: u32 = 15;
-}
-
-/// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
-/// testing.
-fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    parsed.map_or(unset, |n| n & all)
 }
 
 /// Everything a translation depends on besides the container: the
@@ -1279,9 +1286,10 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 63, "the passes of the builds before the wide loads");
+        assert_eq!(usual, 127, "every pass including wide loads runs by default");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
+        assert_eq!(parse_shader_opt(Some("63")), 63);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("127")), all);
@@ -3453,5 +3461,21 @@ mod barycentric_tests {
         assert_eq!(limited_settings[4], 737_854);
         assert_ne!(base_settings, limited_settings);
         assert_ne!(base_fp, limited_fp);
+    }
+
+    #[test]
+    fn explicit_rdna_float_parses_values_and_leaves_unset_none() {
+        assert_eq!(super::parse_explicit_set(None, super::rdna::ALL), None);
+        assert_eq!(super::parse_explicit_set(Some("  "), super::rdna::ALL), None);
+        assert_eq!(super::parse_explicit_set(Some("7"), super::rdna::ALL), Some(7));
+        assert_eq!(super::parse_explicit_set(Some("0"), super::rdna::ALL), Some(0));
+        assert_eq!(super::parse_explicit_set(Some("0x1f"), super::rdna::ALL), Some(super::rdna::ALL));
+        assert_eq!(super::rdna::PORTABLE, 6);
+        assert_eq!(super::rdna::NVIDIA, 7);
+        assert_eq!(super::lower::resolve_host_rdna(None, false, false), super::rdna::PORTABLE);
+        assert_eq!(super::lower::resolve_host_rdna(None, false, true), super::rdna::NVIDIA);
+        assert_eq!(super::lower::resolve_host_rdna(None, true, false), super::rdna::ALL);
+        assert_eq!(super::lower::resolve_host_rdna(Some(0), true, true), 0);
+        assert_eq!(super::lower::resolve_host_rdna(Some(1), false, false), 1);
     }
 }

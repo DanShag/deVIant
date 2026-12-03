@@ -56,18 +56,18 @@ pub const FIRST: u32 = 32;
 /// console load (`s_buffer_load_dwordx2` to `x16` from an SRV, a
 /// `global_load_dwordx2` to `x4`) by one call for every four of them, not
 /// by a call each (`lower.rs`, `raw_dwords`). The same bytes are read.
-/// From fxceless/victory-fork c36971b2. On an RX 7900 XTX it is worth nothing:
-/// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
-/// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
+/// From fxceless/victory-fork c36971b2. On an RX 7900 XTX the driver joins
+/// the loads itself (`18.47 -> 18.45 ms`); on a GTX 1070 (Pascal) it cuts
+/// scalar `rawBufferLoad(mask=1)` across 186 hot shaders (`35,406 -> 5,627`)
+/// and improved live scene frame times (`-2.1 ms` p50 / `-15.2 ms` p95 alone;
+/// `-6.4 ms` p50 / `-13..-21 ms` p95 together with `MAX_MIN | LEGACY | MED3`).
 pub const WIDE: u32 = 64;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// The passes that run when nothing says which: all of them (`127`).
+pub const DEFAULT: u32 = ALL;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
