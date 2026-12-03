@@ -65,6 +65,8 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    #[cfg(test)]
+    pub census: super::bitcode::census::Census,
 }
 
 pub(crate) struct Parts<'a> {
@@ -119,9 +121,18 @@ pub(super) fn expand_mesh(parts: &Parts, layout: super::mesh_expand::Layout) -> 
 }
 
 fn lower_as(parts: &Parts, counted: bool, expansion: Option<super::mesh_expand::Layout>) -> Result<Lowered, ShaderError> {
+    lower_with_opt(parts, counted, expansion, super::shader_opt())
+}
+
+fn lower_with_opt(
+    parts: &Parts,
+    counted: bool,
+    expansion: Option<super::mesh_expand::Layout>,
+    opt: u32,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        let mut lower = Lower::new(parts, &bad);
+        let mut lower = Lower::new(parts, &bad, opt);
         lower.expansion = expansion;
         match lower.run(counted) {
             Ok(l) => return Ok(l),
@@ -279,6 +290,16 @@ struct Lower<'a> {
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
+    /// Suppress per-instruction lane guards while lowering inside a guarded-run branch.
+    suppress_guard: bool,
+    /// Pre-branch head block dominating an active guarded-run branch (`handle` reuse).
+    guard_head: Option<usize>,
+    /// Whether `bitcode::opt::GUARD_BR` guarded-run branching is enabled.
+    guard_br: bool,
+    /// Values read by a phi, another block, or restored lanes.
+    used_elsewhere: HashSet<Value>,
+    /// Last instruction index in its defining block that reads `Value`.
+    last_use_in_block: HashMap<Value, usize>,
     bools: HashMap<(usize, Bool), V>,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
@@ -1436,7 +1457,7 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, opt: u32) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1673,6 +1694,42 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let def_block: HashMap<Value, usize> = p
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, block)| {
+                block
+                    .insts
+                    .iter()
+                    .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
+                    .chain(block.phis.iter().map(move |phi| (phi.value, b)))
+            })
+            .collect();
+        let mut used_elsewhere = HashSet::new();
+        let mut last_use_in_block: HashMap<Value, usize> = HashMap::new();
+        for (ub, block) in p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                used_elsewhere.extend(phi.args.iter().copied());
+            }
+            for (ui, inst) in block.insts.iter().enumerate() {
+                for &(_, r) in &inst.reads {
+                    if def_block.get(&r).copied() == Some(ub) {
+                        last_use_in_block
+                            .entry(r)
+                            .and_modify(|m| *m = (*m).max(ui))
+                            .or_insert(ui);
+                    } else {
+                        used_elsewhere.insert(r);
+                    }
+                }
+            }
+        }
+        for moved in x.res.restored_lanes.values() {
+            if let crate::resource::Moved::Value(v) = *moved {
+                used_elsewhere.insert(v);
+            }
+        }
         Lower {
             s,
             x,
@@ -1682,6 +1739,11 @@ impl<'a> Lower<'a> {
             floats: HashMap::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
+            suppress_guard: false,
+            guard_head: None,
+            guard_br: opt & super::bitcode::opt::GUARD_BR != 0,
+            used_elsewhere,
+            last_use_in_block,
             bools: HashMap::new(),
             lane_bits: HashMap::new(),
             phi_at,
@@ -1774,18 +1836,7 @@ impl<'a> Lower<'a> {
             mask_ok: false,
             ballots: HashMap::new(),
             balloting: HashSet::new(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
+            def_block,
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: HashSet::new(),
@@ -2467,6 +2518,11 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                if let Some(end) = self.guarded_run_end(b, i) {
+                    self.lower_guarded_run(b, i, end)?;
+                    i = end;
+                    continue;
+                }
                 self.inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
@@ -2500,6 +2556,14 @@ impl<'a> Lower<'a> {
             super::triangle::compact(&mut self.s.inputs)
                 .map_err(|what| Stop::Fail(ShaderError::Unsupported { offset: 0, what }))?;
         }
+        #[cfg(test)]
+        let nonuniform_handles = self.s.nonuniform_handles;
+        #[cfg(test)]
+        let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
+        #[cfg(test)]
+        let (dxil, census) = self.s.finish_with_census();
+        #[cfg(not(test))]
+        let dxil = self.s.finish();
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -2507,10 +2571,12 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             #[cfg(test)]
-            nonuniform_handles: self.s.nonuniform_handles,
+            nonuniform_handles,
             #[cfg(test)]
-            wave_ops: self.s.flags & flags::WAVE_OPS != 0,
-            dxil: self.s.finish(),
+            wave_ops,
+            #[cfg(test)]
+            census,
+            dxil,
             user_data,
             samplers: self.samplers,
         })
@@ -4430,6 +4496,9 @@ impl<'a> Lower<'a> {
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
+        if self.suppress_guard {
+            return Ok(None);
+        }
         match self.x.st.guards[b][i] {
             None => Ok(None),
             Some(g) => Ok(Some(self.boolean(g, self.cur)?)),
@@ -4583,6 +4652,189 @@ impl<'a> Lower<'a> {
                 phi
             })
             .collect()
+    }
+
+    fn is_live_out(&self, _b: usize, end: usize, w: Value) -> bool {
+        self.used_elsewhere.contains(&w)
+            || self.last_use_in_block.get(&w).is_some_and(|&u| u >= end)
+    }
+
+    fn can_guard_br_inst(&self, b: usize, k: usize, g: Bool) -> bool {
+        if self.x.st.guards[b][k] != Some(g) {
+            return false;
+        }
+        let inst = &self.x.p.blocks[b].insts[k];
+        if self.sections.get(&b).is_some_and(|s| {
+            s.iter().any(|(&start, sec)| (start..=sec.end).contains(&k))
+                || inst
+                    .writes
+                    .iter()
+                    .any(|&(_, w)| s.values().any(|sec| sec.reads.contains_key(&w)))
+        }) {
+            return false;
+        }
+        if !inst.writes.iter().all(|&(r, _)| matches!(r, Reg::V(_))) {
+            return false;
+        }
+        let name = inst.name();
+        if name.contains("atomic") || reads_mask_as_data(self.x.st, inst) {
+            return false;
+        }
+        match &inst.fields {
+            Fields::Valu(v) => {
+                !(v.dpp.is_some()
+                    || self.x.res.restored_lanes.contains_key(&(b, k))
+                    || self.x.res.waterfall.compares.contains(&(b, k))
+                    || name.starts_with("v_readfirstlane")
+                    || matches!(
+                        name,
+                        "v_readlane_b32"
+                            | "v_writelane_b32"
+                            | "v_movrels_b32"
+                            | "v_movreld_b32"
+                            | "v_movrelsd_b32"
+                            | "v_swaprel_b32"
+                    )
+                    || name.starts_with("v_permlane")
+                    || name.starts_with("v_mbcnt")
+                    || name.starts_with("v_interp_"))
+            }
+            Fields::Buffer { .. } | Fields::Flat { .. } => true,
+            Fields::Image { .. } => {
+                !(name.starts_with("image_bvh")
+                    || self.ordered.contains(&(b, k))
+                    || matches!(
+                        name,
+                        "image_sample"
+                            | "image_sample_o"
+                            | "image_sample_cl"
+                            | "image_sample_b"
+                            | "image_sample_b_cl"
+                            | "image_sample_c"
+                            | "image_sample_c_cl"
+                            | "image_get_lod"
+                            | "image_gather4"
+                    ))
+            }
+            Fields::Sop { .. }
+            | Fields::Sopp { .. }
+            | Fields::Smem { .. }
+            | Fields::Exp { .. }
+            | Fields::Ds { .. }
+            | Fields::Vintrp { .. } => false,
+        }
+    }
+
+    fn guarded_run_end(&self, b: usize, i: usize) -> Option<usize> {
+        if !self.guard_br {
+            return None;
+        }
+        let g = self.x.st.guards[b][i]?;
+        let insts = &self.x.p.blocks[b].insts;
+        let mut end = i;
+        while end < insts.len() && self.can_guard_br_inst(b, end, g) {
+            end += 1;
+        }
+        let len = end - i;
+        if len == 0 {
+            return None;
+        }
+        // Single stores already branch via `begin_guarded`; only branch early
+        // when there is a memory/texture fetch or >= 4 ops sharing the guard.
+        let has_mem_load = (i..end).any(|k| {
+            let inst = &insts[k];
+            matches!(
+                inst.fields,
+                Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
+            ) && !inst.name().contains("store")
+        });
+        (has_mem_load || len >= 4).then_some(end)
+    }
+
+    fn lower_guarded_run(&mut self, b: usize, i: usize, end: usize) -> Result<(), Stop> {
+        let g = self.x.st.guards[b][i].expect("guarded run");
+        let offset = self.x.p.blocks[b].offset;
+        // Record the pre-run `old` VGPR value from the first instruction writing
+        // each register, and collect only values live outside `[i..end)`.
+        let mut first_old: HashMap<u8, V> = HashMap::new();
+        let mut live_outs: Vec<(Value, V)> = Vec::new();
+        let insts = &self.x.p.blocks[b].insts;
+        for k in i..end {
+            let inst = &insts[k];
+            for &(reg, w) in &inst.writes {
+                let Reg::V(r) = reg else { continue };
+                if !self.is_live_out(b, end, w) {
+                    continue;
+                }
+                let old = if let Some(&prev) = first_old.get(&r) {
+                    prev
+                } else {
+                    let first_k = (i..=k)
+                        .find(|&fk| insts[fk].writes.iter().any(|&(fr, _)| fr == Reg::V(r)))
+                        .unwrap_or(k);
+                    let v = match insts[first_k].read(Reg::V(r)).map(|o| self.i32_of(o)) {
+                        Some(Ok(o)) => o,
+                        _ => self.s.m.i32(0),
+                    };
+                    first_old.insert(r, v);
+                    v
+                };
+                live_outs.push((w, old));
+            }
+        }
+        let g_val = self
+            .boolean(g, self.cur)
+            .map_err(|w| unsupported(offset, w))?;
+        if self.s.m.int_value(g_val).is_some_and(|x| x != 0) {
+            self.suppress_guard = true;
+            for k in i..end {
+                if let Err(e) = self.inst(b, k) {
+                    self.suppress_guard = false;
+                    return Err(e);
+                }
+            }
+            self.suppress_guard = false;
+            return Ok(());
+        }
+        let at = self.begin_guarded(Some(g_val));
+        let prev_head = self.guard_head;
+        self.guard_head = at.map(|(head, _)| head);
+        self.suppress_guard = true;
+        for k in i..end {
+            if let Err(e) = self.inst(b, k) {
+                self.suppress_guard = false;
+                self.guard_head = prev_head;
+                return Err(e);
+            }
+        }
+        self.suppress_guard = false;
+        self.guard_head = prev_head;
+        let mut pairs = Vec::with_capacity(live_outs.len());
+        let mut merged_vals = Vec::with_capacity(live_outs.len());
+        for (w, old) in live_outs {
+            if matches!(self.vals.get(&w), Some(Val::Missing(_)) | None) {
+                continue;
+            }
+            match self.i32_of(w) {
+                Ok(inside) => {
+                    pairs.push((inside, old));
+                    merged_vals.push(w);
+                }
+                Err(why) => {
+                    self.vals.insert(w, Val::Missing(why));
+                }
+            }
+        }
+        let joined = self.end_guarded(at, &pairs);
+        for (w, phi_v) in merged_vals.into_iter().zip(joined) {
+            self.vals.insert(w, Val::I32(phi_v));
+        }
+        for k in i..end {
+            for &(_, w) in &self.x.p.blocks[b].insts[k].writes {
+                self.floats.remove(&w);
+            }
+        }
+        Ok(())
     }
 
     /// Code that depends on the lane layout: wave operations, and in compute
@@ -7349,6 +7601,11 @@ impl<'a> Lower<'a> {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
+                    return Ok(h);
+                }
+                if let Some(head) = self.guard_head
+                    && let Some(&h) = self.handles.get(&(head, *load, *first, sampler, props))
+                {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
@@ -13747,5 +14004,504 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    fn lower_test_with_opt(
+        stage: HwStage,
+        words: &[u32],
+        layout: Vec<RootParam>,
+        used: Vec<UsedResource>,
+        threads: [u32; 3],
+        opt: u32,
+    ) -> Result<(Lowered, crate::emit::bitcode::census::Census), crate::ShaderError> {
+        static CENSUS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CENSUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
+        let io = match stage {
+            HwStage::Cs => StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15 | sgprs.max(2) << 1,
+                threads,
+            }),
+            HwStage::Ps => StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            _ => unreachable!(),
+        };
+        let native = NativeProgram {
+            stage,
+            wave64: false,
+            vgprs: 256,
+            layout,
+            used,
+            io,
+            code,
+        };
+        let p = ir::build(&native.code, false, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io_raised = io::raise(&p, &native).unwrap();
+        let l = super::lower_with_opt(
+            &Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io_raised,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            },
+            false,
+            None,
+            opt,
+        )?;
+        let census = l.census.clone();
+        Ok((l, census))
+    }
+
+    fn validate_dxil(dxil: &mut [u8]) {
+        use crate::emit::validator::Validator;
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(dxil).expect("DXIL validation failed");
+        }
+    }
+
+    #[test]
+    fn guarded_run_with_image_sample_lz_branches_with_live_out_phis() {
+        use crate::emit::bitcode::{census, opt};
+        // Compute shader: v1 initialised pre-guard, narrowed EXEC (`v0 < 4`),
+        // `image_sample_lz v[12:15]` + `v_add_f32 v1, v12, v1` (`v13..v15` dead),
+        // restore EXEC, store `v1` and `v2` (unmodified) to raw UAV.
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xBE86_0301, // s_mov_b32 s6, s1
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF40C_0302,
+            0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0 (texture)
+            0xF408_0203,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0 (sampler)
+            0xF408_0602,
+            0xFA00_0040, // s_load_dwordx4 s[24:27], s[4:5], 0x40 (uav)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0285, // v_mov_b32 v2, 5
+            0x7E06_0D00, // v_cvt_f32_u32 v3, v0
+            0x7E08_0303, // v_mov_b32 v4, v3
+            0x7D88_0084, // v_cmp_gt_u32 vcc_lo, 4, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0xF09C_0F08,
+            0x0043_0C03, // image_sample_lz v[12:15], v[3:4], s[12:19], s[8:11]
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x0602_030C, // v_add_f32 v1, v12, v1
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x3420_0082, // v_lshlrev_b32 v16, 2, v0
+            0xE070_1000,
+            0x8006_0110, // buffer_store_dword v1, v16, s[24:27], 0 offen
+            0xE070_1000,
+            0x8006_0210, // buffer_store_dword v2, v16, s[24:27], 0 offen
+            S_ENDPGM,
+        ];
+        let (layout, used) = texture_and_uav_tables();
+        let (mut plain, c_plain) = lower_test_with_opt(
+            HwStage::Cs,
+            &words,
+            layout.clone(),
+            used.clone(),
+            [8, 1, 1],
+            opt::ALL & !opt::GUARD_BR,
+        )
+        .unwrap();
+        let (mut branched, c_br) = lower_test_with_opt(
+            HwStage::Cs,
+            &words,
+            layout,
+            used,
+            [8, 1, 1],
+            opt::ALL,
+        )
+        .unwrap();
+        validate_dxil(&mut plain.dxil);
+        validate_dxil(&mut branched.dxil);
+        let idx = |name: &str| census::KINDS.iter().position(|&k| k == name).unwrap();
+        assert!(c_plain.counts[idx("select")] > 0, "expected guard selects without GUARD_BR");
+        assert_eq!(c_br.counts[idx("select")], 0, "GUARD_BR should eliminate inner guard selects");
+        assert!(c_br.counts[idx("blocks")] > c_plain.counts[idx("blocks")], "GUARD_BR should emit CondBr blocks");
+        assert_eq!(c_br.counts[idx("phi")], 1, "only live-out v1 should get a join phi");
+    }
+
+    #[test]
+    fn guarded_run_overwriting_same_vgpr_twice_merges_only_final_live_out() {
+        use crate::emit::bitcode::{census, opt};
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E02_028A, // v_mov_b32 v1, 10
+            0x7E04_0294, // v_mov_b32 v2, 20
+            0x7D88_0084, // v_cmp_gt_u32 vcc_lo, 4, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+            0x4A06_0282, // v_add_nc_u32 v3, 2, v1 (dead temp)
+            0x4A02_0683, // v_add_nc_u32 v1, 3, v3 (overwrites v1 again)
+            0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x3420_0082, // v_lshlrev_b32 v16, 2, v0
+            0xE070_1000,
+            0x8002_0110, // buffer_store_dword v1, v16, s[8:11], 0 offen
+            S_ENDPGM,
+        ];
+        let layout = vec![root(RootType::Table, 0, 0)];
+        let used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }];
+        let (_, c_plain) = lower_test_with_opt(
+            HwStage::Cs,
+            &words,
+            layout.clone(),
+            used.clone(),
+            [8, 1, 1],
+            opt::ALL & !opt::GUARD_BR,
+        )
+        .unwrap();
+        let (mut branched, c_br) = lower_test_with_opt(
+            HwStage::Cs,
+            &words,
+            layout,
+            used,
+            [8, 1, 1],
+            opt::ALL,
+        )
+        .unwrap();
+        validate_dxil(&mut branched.dxil);
+        let idx = |name: &str| census::KINDS.iter().position(|&k| k == name).unwrap();
+        assert!(
+            c_plain.counts[idx("select")] >= 1,
+            "c_plain={:?} c_br={:?}",
+            c_plain.counts,
+            c_br.counts
+        );
+        assert_eq!(c_br.counts[idx("select")], 0);
+        assert_eq!(c_br.counts[idx("phi")], 1, "only final live-out write to v1 gets a phi");
+    }
+
+    #[test]
+    fn guarded_runs_split_and_refuse_around_barriers_cross_lane_scalar_writes_and_implicit_derivs() {
+        use std::collections::HashMap;
+        use super::Lower;
+        use crate::emit::bitcode::opt;
+        use crate::gfx10::Fields;
+        use crate::resource::Resources;
+        use crate::structure::Structured;
+
+        let make = |stage: HwStage, words: &[u32]| -> (NativeProgram, ir::Program, Structured, Resources, io::Io) {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let (layout, used) = match stage {
+                HwStage::Cs => {
+                    let (mut l, mut u) = texture_tables();
+                    l.push(root(RootType::Constants, 2, 2));
+                    u.push(UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 16,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 0,
+                        slot: 0,
+                    });
+                    (l, u)
+                }
+                HwStage::Ps => texture_tables(),
+                _ => unreachable!(),
+            };
+            let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
+            let io_stage = match stage {
+                HwStage::Cs => StageIo::Cs(ComputeIo {
+                    rsrc2: 1 << 15 | sgprs.max(2) << 1,
+                    threads: [8, 1, 1],
+                }),
+                HwStage::Ps => StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+                _ => unreachable!(),
+            };
+            let native = NativeProgram {
+                stage,
+                wave64: false,
+                vgprs: 256,
+                layout,
+                used,
+                io: io_stage,
+                code,
+            };
+            let p = ir::build(&native.code, false, 256).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io_r = io::raise(&p, &native).unwrap();
+            (native, p, st, res, io_r)
+        };
+
+        // 1. Barrier + readfirstlane + DPP + v_cmp split inside a guarded run.
+        let cs_words = [
+            0x7D88_0084, // v_cmp_gt_u32 vcc_lo, 4, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0x7E02_0281, // v_mov_b32 v1, 1 (eligible)
+            0x7E02_0282, // v_mov_b32 v1, 2
+            0xBF8A_0000, // s_barrier (must fail)
+            0x7E18_0501, // v_readfirstlane_b32 s12, v1 (must fail)
+            0x7E02_02E9,
+            0x0000_0001, // v_mov_b32_dpp8 v1, v1 (must fail)
+            0x7D84_0200, // v_cmp_eq_u32 vcc_lo, s0, v1 (scalar write: must fail)
+            0x4A02_0381, // v_add_nc_u32 v1, 1, v1
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            S_ENDPGM,
+        ];
+        let (native, p, st, res, io_r) = make(HwStage::Cs, &cs_words);
+        let bad = HashMap::new();
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io_r,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let l = Lower::new(&parts, &bad, opt::ALL);
+        let g = st.guards[0]
+            .iter()
+            .flatten()
+            .copied()
+            .next()
+            .expect("guard");
+        let by_name = |needle: &str| {
+            p.blocks[0]
+                .insts
+                .iter()
+                .position(|inst| inst.name() == needle)
+                .unwrap()
+        };
+        assert!(!l.can_guard_br_inst(0, by_name("s_barrier"), g));
+        assert!(!l.can_guard_br_inst(0, by_name("v_readfirstlane_b32"), g));
+        let dpp_idx = p.blocks[0]
+            .insts
+            .iter()
+            .position(|inst| matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some()))
+            .unwrap();
+        assert!(!l.can_guard_br_inst(0, dpp_idx, g));
+        assert!(!l.can_guard_br_inst(0, by_name("v_cmp_eq_u32"), g));
+        assert!(l.can_guard_br_inst(0, by_name("v_add_nc_u32"), g));
+
+        // 2. PS implicit-derivative `image_sample` is refused, `image_sample_lz` is accepted.
+        let ps_words = [
+            0xBE94_0300, // s_mov_b32 s20, s0
+            0xBE95_0380, // s_mov_b32 s21, 0
+            0xBE96_0301, // s_mov_b32 s22, s1
+            0xBE97_0380, // s_mov_b32 s23, 0
+            0xF40C_000A,
+            0xFA00_0000, // s_load_dwordx8 s[0:7], s[20:21], 0
+            0xF408_020B,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[22:23], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7D88_0084, // v_cmp_gt_u32 vcc_lo, 4, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0xF080_0100,
+            0x0040_0301, // image_sample v3, v[1:2], s[0:7], s[8:11]
+            0xF09C_0F08,
+            0x0040_0C01, // image_sample_lz v[12:15], v[1:2], s[0:7], s[8:11]
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            S_ENDPGM,
+        ];
+        let (native, p, st, res, io_r) = make(HwStage::Ps, &ps_words);
+        let bad = HashMap::new();
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io_r,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let l = Lower::new(&parts, &bad, opt::ALL);
+        let idx_sample = p.blocks[0]
+            .insts
+            .iter()
+            .position(|inst| inst.name() == "image_sample")
+            .unwrap();
+        let idx_lz = p.blocks[0]
+            .insts
+            .iter()
+            .position(|inst| inst.name() == "image_sample_lz")
+            .unwrap();
+        let g_ps = st.guards[0][idx_sample].expect("ps guard");
+        assert!(!l.can_guard_br_inst(0, idx_sample, g_ps));
+        assert!(l.can_guard_br_inst(0, idx_lz, g_ps));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn differential_compute_guard_br_matches_select_lowering() {
+        use crate::emit::bitcode::opt;
+        use crate::emit::{HostShader, host, valu_tests};
+        // Compute shader (`threads=[8,1,1]`): reads input SRV `s[16:19]`,
+        // sets pre-run `v1 = v0 + 100`, `v2 = v0 + 200`, narrows EXEC for `v0 < 4`,
+        // executes guarded `buffer_load_dword` + multiple overwrites of `v1` and `v2`,
+        // restores EXEC, and writes `(v1, v2)` to output UAV `s[8:11]`.
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0402,
+            0xFA00_0000, // s_load_dwordx4 s[16:19], s[4:5], 0 (SRV)
+            0xF408_0202,
+            0xFA00_0020, // s_load_dwordx4 s[8:11], s[4:5], 0x20 (UAV)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E02_02FF,
+            100,         // v_mov_b32 v1, 100
+            0x4A02_0101, // v_add_nc_u32 v1, v1, v0 (v1 = v0 + 100)
+            0x7E04_02FF,
+            200,         // v_mov_b32 v2, 200
+            0x4A04_0102, // v_add_nc_u32 v2, v2, v0 (v2 = v0 + 200)
+            0x3420_0082, // v_lshlrev_b32 v16, 2, v0 (byte offset for SRV)
+            0x7D88_0084, // v_cmp_gt_u32 vcc_lo, 4, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0xE030_1000,
+            0x8004_0310, // buffer_load_dword v3, v16, s[16:19], 0 offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x4A02_0701, // v_add_nc_u32 v1, v1, v3
+            0x4A02_0285, // v_add_nc_u32 v1, 5, v1
+            0x4A04_0681, // v_add_nc_u32 v2, 1, v3
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x3422_0083, // v_lshlrev_b32 v17, 3, v0 (8 bytes per thread in UAV)
+            0xE070_1000,
+            0x8002_0111, // buffer_store_dword v1, v17, s[8:11], 0 offen
+            0xE070_1004,
+            0x8002_0211, // buffer_store_dword v2, v17, s[8:11], offset:4 offen
+            S_ENDPGM,
+        ];
+        let layout = vec![root(RootType::Table, 0, 0)];
+        let used = vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+        ];
+        let (mut plain, _) = lower_test_with_opt(
+            HwStage::Cs,
+            &words,
+            layout.clone(),
+            used.clone(),
+            [8, 1, 1],
+            opt::ALL & !opt::GUARD_BR,
+        )
+        .unwrap();
+        let (mut branched, _) = lower_test_with_opt(
+            HwStage::Cs,
+            &words,
+            layout,
+            used,
+            [8, 1, 1],
+            opt::ALL,
+        )
+        .unwrap();
+        validate_dxil(&mut plain.dxil);
+        validate_dxil(&mut branched.dxil);
+
+        let _one = valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Wave-level EXEC mask code declares WaveSize(32), which WARP's SM 6.6
+        // pipeline creation refuses (max wave lane count 4).
+        let Ok(host) = host::Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; differential dispatch skipped");
+            return;
+        };
+        let input: Vec<u32> = (0..8u32).map(|i| 1000 + i * 17).collect();
+        let run = |l: Lowered| -> Vec<u32> {
+            let cs = HostShader {
+                stage: HwStage::Cs,
+                dxil: l.dxil,
+                user_data: l.user_data,
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: Vec::new(),
+            };
+            let (root, pso) = host.compute_pipeline(&cs).unwrap();
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &host::Dispatch {
+                        roots: vec![(0, host::Root::Constants(vec![0]))],
+                        views: &[
+                            host::View::Buffer {
+                                data: &input,
+                                stride: host::Stride::Raw,
+                            },
+                            host::View::RawUav(16),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap();
+            out[0][..16].to_vec()
+        };
+        let out_plain = run(plain);
+        let out_branched = run(branched);
+        assert_eq!(out_branched, out_plain);
+        // Active lanes (0..4): v1 = (i + 100) + (1000 + i*17) + 5, v2 = (1000 + i*17) + 1.
+        // Inactive lanes (4..8): keep pre-run v1 = i + 100, v2 = i + 200.
+        for i in 0..8u32 {
+            let want = if i < 4 {
+                [100 + i + 1000 + i * 17 + 5, 1000 + i * 17 + 1]
+            } else {
+                [100 + i, 200 + i]
+            };
+            assert_eq!(&out_branched[2 * i as usize..2 * i as usize + 2], &want);
+        }
     }
 }

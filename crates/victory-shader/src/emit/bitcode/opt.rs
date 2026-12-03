@@ -62,11 +62,16 @@ pub const FIRST: u32 = 32;
 /// and improved live scene frame times (`-2.1 ms` p50 / `-15.2 ms` p95 alone;
 /// `-6.4 ms` p50 / `-13..-21 ms` p95 together with `MAX_MIN | LEGACY | MED3`).
 pub const WIDE: u32 = 64;
+/// Not a pass over the module: lowers maximal contiguous same-guard runs
+/// that do memory/texture fetches or >=4 VGPR instructions under one per-lane
+/// `if (g)` branch with live-out phis at the join, rather than executing the
+/// block unconditionally with per-instruction `select`s (`lower.rs`).
+pub const GUARD_BR: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: all of them (`127`).
+pub const ALL: u32 = MODULE | FIRST | WIDE | GUARD_BR;
+/// The passes that run when nothing says which: all of them (`255`).
 pub const DEFAULT: u32 = ALL;
 
 /// What the instructions a module writes use, of the features a shader

@@ -559,7 +559,18 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_inner(false).0
+    }
+
+    /// Like [`Self::finish`], also returning the module's post-optimisation census.
+    #[cfg(test)]
+    pub(super) fn finish_with_census(self) -> (Vec<u8>, super::bitcode::census::Census) {
+        let (dxil, census) = self.finish_inner(true);
+        (dxil, census.expect("census"))
+    }
+
+    fn finish_inner(mut self, count: bool) -> (Vec<u8>, Option<super::bitcode::census::Census>) {
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -912,6 +923,7 @@ impl Shader {
 
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
+        let census = count.then(|| self.m.census());
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
@@ -986,7 +998,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), census)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
