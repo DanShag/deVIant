@@ -432,8 +432,43 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
+/// Default byte cap for [`window_card_most`] chosen from the adapter's local
+/// VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
+///
+/// - Unknown (`None`, e.g. WARP): `0` (windows stay in host memory).
+/// - `<= 12 GiB`: `1536 MiB`, verified on the 8 GB card without texture pressure
+///   (`passes_none=0`; `2048 MiB` pushed near budget and crashed during load).
+/// - `> 12 GiB` and `< 20 GiB` (16 GB cards): `3072 MiB`.
+/// - `>= 20 GiB` (24–32+ GB cards): `4096 MiB`.
+fn default_window_card_limit(local_vram_budget: Option<u64>) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1024 * MIB;
+    let Some(budget_bytes) = local_vram_budget else {
+        return 0;
+    };
+    if budget_bytes <= 12 * GIB {
+        1536 * MIB
+    } else if budget_bytes < 20 * GIB {
+        3072 * MIB
+    } else {
+        4096 * MIB
+    }
+}
+
+/// Resolve the byte cap for [`window_card_most`] from the adapter's local VRAM
+/// budget and an optional explicit MiB override from `VICTORY_CARD_WINDOWS_MB`.
+fn resolve_window_card_limit(local_vram_budget: Option<u64>, max_mb_override: Option<u64>) -> u64 {
+    const MIB: u64 = 1 << 20;
+    max_mb_override.map_or_else(
+        || default_window_card_limit(local_vram_budget),
+        |mb| mb.saturating_mul(MIB),
+    )
+}
+
 /// The most bytes of windows outside buffers whose copies go to the card's
-/// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none).
+/// memory (`VICTORY_CARD_WINDOWS_MB`; scales with local VRAM budget by default:
+/// `1536 MiB` on `<= 12 GiB`, `3072 MiB` on 16 GB, `4096 MiB` on `>= 20 GiB`,
+/// `0` when unknown/WARP; explicit env var overrides, including `0` for none).
 ///
 /// Windows are two thirds of the PC memory the card shares (run 104: 861
 /// windows, 3,552 MB of 5,400), and every draw that takes vertices, indices
@@ -453,7 +488,15 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        let env_mb = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let bytes = resolve_window_card_limit(vram_budget, env_mb);
+        tracing::info!(
+            vram_budget_mb = vram_budget.map(|b| b >> 20),
+            card_windows_max_mb = bytes >> 20,
+            "card window limit"
+        );
+        bytes
     })
 }
 
@@ -5457,8 +5500,8 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of,
+        WINDOW, cover, default_card_limits, default_window_card_limit, grid, holder, longest_tail,
+        resolve_card_limits, resolve_window_card_limit, tail_of, window_of,
     };
 
     #[test]
@@ -5488,6 +5531,34 @@ mod window_tests {
         assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
         assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+    }
+
+    #[test]
+    fn window_card_limit_scales_with_local_vram_budget() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        assert_eq!(default_window_card_limit(None), 0);
+        for budget in [8 * GIB, 11 * GIB, 12 * GIB] {
+            assert_eq!(default_window_card_limit(Some(budget)), 1536 * MIB);
+            assert_eq!(resolve_window_card_limit(Some(budget), None), 1536 * MIB);
+        }
+
+        for budget in [12 * GIB + 1, 13 * GIB, 16 * GIB] {
+            assert_eq!(default_window_card_limit(Some(budget)), 3072 * MIB);
+            assert_eq!(resolve_window_card_limit(Some(budget), None), 3072 * MIB);
+        }
+
+        for budget in [20 * GIB, 24 * GIB, 32 * GIB] {
+            assert_eq!(default_window_card_limit(Some(budget)), 4096 * MIB);
+            assert_eq!(resolve_window_card_limit(Some(budget), None), 4096 * MIB);
+        }
+
+        // Explicit env overrides always win, including 0 to disable card windows.
+        assert_eq!(resolve_window_card_limit(Some(8 * GIB), Some(0)), 0);
+        assert_eq!(resolve_window_card_limit(Some(16 * GIB), Some(2048)), 2048 * MIB);
+        assert_eq!(resolve_window_card_limit(None, Some(1024)), 1024 * MIB);
+        assert_eq!(resolve_window_card_limit(None, Some(u64::MAX)), u64::MAX);
     }
 
     /// An ask that may take any window takes the longest that holds all of
