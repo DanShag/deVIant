@@ -930,13 +930,18 @@ fn place<'a>(
     total
 }
 
+/// How [`Memory`] is backed and freed.
+enum MemoryBacking {
+    Heap(Layout),
+    #[cfg(windows)]
+    Virtual(usize),
+    Allocator(u64),
+}
+
 /// Zeroed host memory standing in for GPU memory.
 pub(crate) struct Memory {
     ptr: NonNull<u8>,
-    layout: Layout,
-    /// Set when the memory came from the title's allocator, with these
-    /// allocation attributes (it goes back there).
-    attributes: Option<u64>,
+    backing: MemoryBacking,
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
@@ -1012,8 +1017,7 @@ impl Memory {
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
         Ok(Memory {
             ptr,
-            layout,
-            attributes: Some(attributes),
+            backing: MemoryBacking::Allocator(attributes),
         })
     }
 
@@ -1033,6 +1037,10 @@ impl Memory {
             .filter(|&(size, _)| size > 0)
             .and_then(|(size, align)| Layout::from_size_align(size, align).ok())
             .ok_or(E_INVALIDARG)?;
+        #[cfg(windows)]
+        if info.alignment >= KIB_64 {
+            return Self::new_virtual(info.size, layout.size(), layout.align());
+        }
         // SAFETY: the size is non-zero.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
         // The big ones are named in the log: the memory line counts our own
@@ -1043,18 +1051,79 @@ impl Memory {
         }
         Ok(Memory {
             ptr,
-            layout,
-            attributes: None,
+            backing: MemoryBacking::Heap(layout),
+        })
+    }
+
+    #[cfg(windows)]
+    fn new_virtual(reported_size: u64, size: usize, align: usize) -> Result<Memory, HRESULT> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
+            MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc, VirtualAlloc2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const PAGE: usize = KIB_64 as usize;
+
+        // Round the VAD to whole 64 KiB pages so `watch::kernel_written`
+        // (`GetWriteWatch` by `PAGE`) never spans past the reservation.
+        let bytes = size.checked_next_multiple_of(PAGE).ok_or(E_INVALIDARG)?;
+        let kind = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+        let raw = if align == PAGE {
+            // SAFETY: null base with `MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH`
+            // allocates zeroed, 64 KiB-aligned read/write memory.
+            unsafe { VirtualAlloc(std::ptr::null(), bytes, kind, PAGE_READWRITE) }
+        } else {
+            let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: std::ptr::null_mut(),
+                HighestEndingAddress: std::ptr::null_mut(),
+                Alignment: align,
+            };
+            let mut parameter = MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+            // SAFETY: valid alignment (>= 64 KiB, power of two) and `parameter` outlives the call.
+            unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    bytes,
+                    kind,
+                    PAGE_READWRITE,
+                    &mut parameter,
+                    1,
+                )
+            }
+        };
+        let ptr = NonNull::new(raw.cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
+        crate::watch::title_memory_allocated(ptr.as_ptr() as usize, bytes);
+        if reported_size >= 32 << 20 {
+            tracing::info!(mb = reported_size >> 20, at = ?ptr, "memory for the title from our allocator (a heap or a descriptor heap)");
+        }
+        Ok(Memory {
+            ptr,
+            backing: MemoryBacking::Virtual(bytes),
         })
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        match (self.attributes, ALLOCATOR.get()) {
-            (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
+        match self.backing {
+            MemoryBacking::Allocator(attributes) => {
+                if let Some(&(_, free)) = ALLOCATOR.get() {
+                    free(self.ptr.as_ptr().cast(), attributes);
+                }
+            }
+            #[cfg(windows)]
+            MemoryBacking::Virtual(bytes) => {
+                use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+                crate::watch::title_memory_freed(self.ptr.as_ptr() as usize, bytes);
+                // SAFETY: `self.ptr` came from `VirtualAlloc`/`VirtualAlloc2` with `MEM_RESERVE`.
+                unsafe { VirtualFree(self.ptr.as_ptr().cast(), 0, MEM_RELEASE) };
+            }
             // SAFETY: allocated in `new` with this layout.
-            _ => unsafe { dealloc(self.ptr.as_ptr(), self.layout) },
+            MemoryBacking::Heap(layout) => unsafe { dealloc(self.ptr.as_ptr(), layout) },
         }
     }
 }
@@ -3207,7 +3276,13 @@ extern "system" fn gpu_address(this: This) -> u64 {
     if at >> 40 != 0 {
         static ONCE: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
         let backing = match r.backing {
-            Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
+            Backing::Committed(ref m) => {
+                let attributes = match m.backing {
+                    MemoryBacking::Allocator(a) => Some(a),
+                    _ => None,
+                };
+                format!("committed, attributes {attributes:?}")
+            }
             Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
             Backing::Address(_) => "at a title address".into(),
         };
@@ -4576,5 +4651,31 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn heap_memory_with_page_alignment_is_write_watched() {
+        for (size, align) in [(4096u64, KIB_64), (100_000u64, 2 << 20)] {
+            let mem = Memory::new(AllocationInfo { size, alignment: align }).expect("virtual memory");
+            let base = mem.address() as usize;
+            assert_eq!(base % align as usize, 0, "align {align:#x}");
+            let tail = base + size as usize - 1;
+            // SAFETY: `size` bytes are committed and zeroed.
+            unsafe {
+                assert_eq!((base as *const u8).read(), 0);
+                assert_eq!((tail as *const u8).read(), 0);
+            }
+            let (before, _) = crate::watch::writes(base, base + size as usize, false).expect("write-watched");
+            // SAFETY: inside the allocated region.
+            unsafe { (tail as *mut u8).write_volatile(0x5a) };
+            let (after, pages) = crate::watch::writes(base, base + size as usize, false).expect("write-watched");
+            let expected_page = tail / crate::watch::PAGE;
+            assert!(after >= before);
+            assert!(
+                pages.iter().any(|&(p, w)| p == expected_page && w > before),
+                "expected write on page {expected_page:#x}, got {pages:?}"
+            );
+        }
     }
 }

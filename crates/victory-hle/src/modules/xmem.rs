@@ -316,6 +316,14 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
+fn aligned_virtual(attributes: u64) -> Option<usize> {
+    if attributes & ALLOC_32BIT != 0 {
+        return None;
+    }
+    let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
+    (align >= PAGE).then_some(align)
+}
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
@@ -326,6 +334,44 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
         );
+    }
+    if let Some(align) = aligned_virtual(attributes) {
+        let Some(alloc_size) = size.max(1).checked_next_multiple_of(PAGE) else {
+            return std::ptr::null_mut();
+        };
+        let kind = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+        let at = if align == PAGE {
+            // SAFETY: null base with `MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH`
+            // allocates 64 KiB-aligned write-watched memory.
+            unsafe { VirtualAlloc(std::ptr::null(), alloc_size, kind, PAGE_READWRITE) }
+        } else {
+            let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: std::ptr::null_mut(),
+                HighestEndingAddress: std::ptr::null_mut(),
+                Alignment: align,
+            };
+            let mut parameter = MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+            // SAFETY: valid alignment (>= PAGE, power of two) and `parameter` outlives the call.
+            unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    alloc_size,
+                    kind,
+                    PAGE_READWRITE,
+                    &mut parameter,
+                    1,
+                )
+            }
+        };
+        if at.is_null() {
+            tracing::warn!(size, align, "XMemAllocDefault: virtual allocation refused");
+        } else {
+            victory_gpu::title_memory_allocated(at as usize, alloc_size);
+        }
+        return at;
     }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
@@ -359,7 +405,8 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
     // whole reservation, or a header-prefixed block.
     unsafe {
-        if attributes & ALLOC_32BIT != 0 {
+        if attributes & ALLOC_32BIT != 0 || aligned_virtual(attributes).is_some() {
+            victory_gpu::title_memory_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -1930,6 +1977,28 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
+    }
+
+    #[test]
+    fn alloc_default_page_aligned_is_write_watched() {
+        use windows_sys::Win32::System::Memory::GetWriteWatch;
+        for (field, align) in [(0x10u64, PAGE), (0x15u64, 2 * MIB)] {
+            let attributes = field << ALIGNMENT_SHIFT | 1 << 29;
+            let size = 100_000usize;
+            let p = XMemAllocDefault(size, attributes);
+            assert!(!p.is_null());
+            assert_eq!(p as usize % align, 0, "align {align:#x}");
+            // SAFETY: `size` bytes were committed and are writable.
+            unsafe { p.cast::<u8>().add(size - 1).write_volatile(0x3c) };
+            let (mut found, mut count, mut granularity) = ([0usize; 32], 32usize, 0u32);
+            // SAFETY: room for `count` addresses across the page-rounded allocation.
+            let status = unsafe {
+                GetWriteWatch(0, p, size.next_multiple_of(PAGE), found.as_mut_ptr().cast(), &mut count, &mut granularity)
+            };
+            assert_eq!(status, 0, "GetWriteWatch failed for align {align:#x}");
+            assert!(count > 0, "write not recorded for align {align:#x}");
+            XMemFreeDefault(p, attributes);
+        }
     }
 
     #[test]
