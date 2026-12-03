@@ -755,6 +755,58 @@ fn wide_compaction_uses_the_first_active_lanes_atomic_result() {
     eprintln!("ran the compaction on hardware with active lanes in either half");
 }
 
+/// A skip (`s_cbranch_execz`) guarding a loop whose inner `s_cbranch_execz`
+/// skips the latch comparison (`5dc3b25986622949`, B90 -> B91..B96). Leaving
+/// out the outer skip lets an `EXEC == 0` wave enter the loop, leave SCC = 0
+/// on every iteration, spin until the loop bound exits, and drop the stores
+/// after the join. Keeping and widening the outer skip reaches the store when
+/// all 64 lanes skip (`s0 = 0`) as well as when lanes enter (`s0 = 10`, `64`).
+#[test]
+fn a_skip_holding_a_loop_is_not_walked_with_exec_zero() {
+    let native = native(&[
+        0x7D88_0001, // v_cmp_gt_u32 vcc, s1, v0
+        0xBE92_046A, // s_mov_b64 s[18:19], vcc
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0008, // s_cbranch_execz restore
+        0x7E20_0500, // v_readfirstlane_b32 s16, v0 (forces wave32 retry/widen)
+        0xBE86_0380, // s_mov_b32 s6, 0
+        0x8106_8106, // loop_head: s_add_i32 s6, s6, 1
+        0xBE8E_2412, // s_and_saveexec_b64 s[14:15], s[18:19]
+        0xBF88_0001, // s_cbranch_execz latch
+        0xBF03_1006, // s_cmp_ge_i32 s6, s16
+        0xBEFE_040E, // latch: s_mov_b64 exec, s[14:15]
+        0xBF84_FFFA, // s_cbranch_scc0 loop_head
+        0xBEFE_040C, // restore: s_mov_b64 exec, s[12:13]
+        0x7E00_02FF,
+        0x1234_5678, // v_mov_b32 v0, 0x1234_5678
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    assert!(ir::without_skips(&p, false).is_none());
+    assert!(ir::without_skips(&p, true).is_none());
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let container = crate::dxbc::Container {
+        digest: [0x5d, 0xc3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        version: (1, 0),
+        parts: Vec::new(),
+    };
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let shader = super::emit(&container, &native, &p, &st, &io, &res).expect("emit wave32");
+    lower::TEST_HOST_WAVE.set(was);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for below in [0u32, 10, 64] {
+        let Some(got) = on_the_card(&shader, [below, 32]) else { return };
+        assert_eq!(got, 0x1234_5678, "below={below}");
+    }
+}
+
 /// A dispatch counted in threads: of the last group only the lanes below the
 /// count store (after DexNom/VIctory bc3cd4b0).
 #[test]

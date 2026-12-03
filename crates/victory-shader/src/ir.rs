@@ -837,6 +837,11 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         }
         v
     };
+    // Blocks reached earlier in reverse postorder indicate loop back-edges.
+    let mut rpo = vec![usize::MAX; n];
+    for (i, &block) in reverse_postorder(&p.blocks).iter().enumerate() {
+        rpo[block] = i;
+    }
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
         let mut inside = vec![false; n];
@@ -857,6 +862,45 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         // entered only through the branch
         for x in (0..n).filter(|&x| inside[x]) {
             if p.blocks[x].preds.iter().any(|&q| q != b && !inside[q]) {
+                return None;
+            }
+        }
+        // A loop inside the skipped region whose latch branches on an SCC
+        // joined across an inner branch (for instance `s_and_saveexec_b64;
+        // s_cbranch_execz` skipping the exit compare before `s_cbranch_scc0`,
+        // as in 5dc3b25986622949 B90 -> B94..B96) can fail to terminate when
+        // walked with `EXEC == 0`, spinning until the loop safety bound exits
+        // the shader. Note that the back-edge in RPO may come from a latch pad
+        // (`B96 -> B93 -> B94`) rather than directly from the branching block.
+        // Plain counted or mask-drain loops stay eligible.
+        let mut in_loop = vec![false; n];
+        for tail in (0..n).filter(|&t| inside[t]) {
+            for &h in &p.blocks[tail].exit.successors() {
+                if !inside[h] || rpo[h] == usize::MAX || rpo[h] > rpo[tail] {
+                    continue;
+                }
+                in_loop[h] = true;
+                in_loop[tail] = true;
+                let mut back = vec![tail];
+                while let Some(u) = back.pop() {
+                    if u == h {
+                        continue;
+                    }
+                    for &q in &p.blocks[u].preds {
+                        if inside[q] && !in_loop[q] {
+                            in_loop[q] = true;
+                            back.push(q);
+                        }
+                    }
+                }
+            }
+        }
+        for x in (0..n).filter(|&x| in_loop[x]) {
+            if let Some(term) = p.blocks[x].insts.last()
+                && matches!(term.name(), "s_cbranch_scc0" | "s_cbranch_scc1")
+                && let Some(scc) = term.read(Reg::Scc)
+                && p.blocks[x].phis.iter().any(|phi| phi.value == scc)
+            {
                 return None;
             }
         }
@@ -1762,6 +1806,54 @@ mod tests {
         let idle = skip(&[SET, USE], &[0xBEFE_0406, 0xBEFE_040C, 0x7E04_0200]);
         assert!(without_skips(&idle, false).is_none());
         assert_eq!(skips(&without_skips(&idle, true).expect("left out")), 0);
+    }
+
+    #[test]
+    fn a_skip_holding_a_loop_is_not_left_out() {
+        let joined_latch = skip(
+            &[
+                0xBE86_0380, // s_mov_b32 s6, 0
+                0x8106_8106, // s_add_i32 s6, s6, 1
+                0xBE8E_2412, // s_and_saveexec_b64 s[14:15], s[18:19]
+                0xBF88_0001, // s_cbranch_execz latch
+                0xBF03_8406, // s_cmp_ge_i32 s6, 4
+                0xBEFE_040E, // latch: s_mov_b64 exec, s[14:15]
+                0xBF84_FFFA, // s_cbranch_scc0 -> s_add_i32
+            ],
+            &[],
+        );
+        assert_eq!(skips(&joined_latch), 2);
+        assert!(without_skips(&joined_latch, false).is_none());
+        assert!(without_skips(&joined_latch, true).is_none());
+
+        let joined_latch_pad = skip(
+            &[
+                0xBE86_0380, // s_mov_b32 s6, 0
+                0xBF82_0001, // s_branch header (past latch pad at lower offset)
+                0x8106_8106, // pad: s_add_i32 s6, s6, 1 (falls through to header)
+                0xBE8E_2412, // header: s_and_saveexec_b64 s[14:15], s[18:19]
+                0xBF88_0001, // s_cbranch_execz latch
+                0xBF03_8406, // s_cmp_ge_i32 s6, 4
+                0xBEFE_040E, // latch: s_mov_b64 exec, s[14:15]
+                0xBF84_FFF9, // s_cbranch_scc0 pad
+            ],
+            &[],
+        );
+        assert_eq!(skips(&joined_latch_pad), 2);
+        assert!(without_skips(&joined_latch_pad, false).is_none());
+        assert!(without_skips(&joined_latch_pad, true).is_none());
+
+        let plain = skip(
+            &[
+                0xBE86_0380, // s_mov_b32 s6, 0
+                0x8106_8106, // s_add_i32 s6, s6, 1
+                0xBF03_8406, // s_cmp_ge_i32 s6, 4
+                0xBF84_FFFD, // s_cbranch_scc0 -> s_add_i32
+            ],
+            &[],
+        );
+        assert_eq!(skips(&plain), 1);
+        assert_eq!(skips(&without_skips(&plain, false).expect("plain loop skipped")), 0);
     }
 
     #[test]
