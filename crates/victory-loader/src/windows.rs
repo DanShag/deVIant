@@ -63,16 +63,9 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     // and no imports, so loading it runs no title code.
     let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
     if module.is_null() {
-        bail!(
-            "LoadLibraryExW({}) failed: {}{}",
-            path.display(),
-            std::io::Error::last_os_error(),
-            if prepared.info.has_relocations {
-                ""
-            } else {
-                " (image has no relocations; its preferred base may be taken)"
-            }
-        );
+        let err = std::io::Error::last_os_error();
+        let hint = load_library_hint(err.raw_os_error(), prepared.info.has_relocations);
+        bail!("LoadLibraryExW({}) failed: {err}{hint}", path.display());
     }
     let loaded = LoadedImage {
         module,
@@ -179,6 +172,21 @@ impl ImportResolver for WithTitleDlls<'_> {
                 address,
                 provenance: Provenance::Title,
             })
+    }
+}
+
+/// Actionable context appended to [`load`]'s `LoadLibraryExW` error message.
+fn load_library_hint(raw_os_error: Option<i32>, has_relocations: bool) -> &'static str {
+    const ERROR_MOD_NOT_FOUND: i32 = 126;
+    match (raw_os_error == Some(ERROR_MOD_NOT_FOUND), has_relocations) {
+        (true, true) => {
+            " (Windows error 126: check that the cache path is accessible, not blocked/quarantined by antivirus, and required system/VC++ runtime DLLs are installed)"
+        }
+        (true, false) => {
+            " (Windows error 126: check that the cache path is accessible, not blocked/quarantined by antivirus, and required system/VC++ runtime DLLs are installed; image has no relocations and its preferred base may be taken)"
+        }
+        (false, false) => " (image has no relocations; its preferred base may be taken)",
+        (false, true) => "",
     }
 }
 
@@ -423,5 +431,22 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_library_hint;
+
+    #[test]
+    fn load_library_hint_formats_error_126_and_relocation_notes() {
+        assert!(load_library_hint(Some(126), true).contains("Windows error 126"));
+        let both = load_library_hint(Some(126), false);
+        assert!(both.contains("Windows error 126"));
+        assert!(both.contains("no relocations"));
+        assert!(load_library_hint(Some(5), false).contains("no relocations"));
+        assert!(!load_library_hint(Some(5), false).contains("error 126"));
+        assert_eq!(load_library_hint(Some(5), true), "");
+        assert_eq!(load_library_hint(None, true), "");
     }
 }

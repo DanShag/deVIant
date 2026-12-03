@@ -1299,14 +1299,46 @@ fn root_signature(
                     error.GetBufferPointer().cast::<u8>(),
                     error.GetBufferSize(),
                 );
-                tracing::warn!("root signature: {}", String::from_utf8_lossy(text));
+                let msg = String::from_utf8_lossy(text);
+                tracing::warn!("root signature: {msg}");
+                if let Some(hint) = root_signature_hint(&msg) {
+                    tracing::warn!("{hint}");
+                }
+            } else {
+                tracing::warn!(error = %e, "root signature serialization failed");
+                if let Some(hint) = root_signature_hint(&e.to_string()) {
+                    tracing::warn!("{hint}");
+                }
             }
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        device
+            .CreateRootSignature(0, bytes)
+            .map(|rs| (rs, bytes.to_vec()))
+            .inspect_err(|e| {
+                let msg = e.to_string();
+                tracing::warn!(error = %msg, "CreateRootSignature failed");
+                if let Some(hint) = root_signature_hint(&msg) {
+                    tracing::warn!("{hint}");
+                }
+            })
+    }
+}
+
+/// Actionable context when host D3D12 rejects root signature flags `0xc00`
+/// (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED`).
+fn root_signature_hint(err_text: &str) -> Option<&'static str> {
+    let lower = err_text.to_ascii_lowercase();
+    if lower.contains("c00") || lower.contains("directly_indexed") || lower.contains("e_invalidarg")
+    {
+        Some(
+            "root signature flags 0xc00 (CBV_SRV_UAV/SAMPLER_HEAP_DIRECTLY_INDEXED) require Shader Model 6.6 runtime support: Windows 11, or Windows 10 22H2 with D3D12 Agility SDK and an SM 6.6 GPU driver",
+        )
+    } else {
+        None
     }
 }
 
@@ -1768,5 +1800,14 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    #[test]
+    fn root_signature_hint_explains_flags_c00_and_sm66() {
+        let h1 = root_signature_hint("Root signature flags (c00) are invalid").unwrap();
+        assert!(h1.contains("Shader Model 6.6") && h1.contains("Agility SDK"));
+        assert!(root_signature_hint("CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED unsupported").is_some());
+        assert!(root_signature_hint("0x80070057 (E_INVALIDARG)").is_some());
+        assert_eq!(root_signature_hint("unrelated resource failure"), None);
     }
 }

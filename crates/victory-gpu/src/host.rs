@@ -906,6 +906,7 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        check_shader_model_support(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -10934,6 +10935,62 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn shader_model_warning_flags_below_sm66() {
+        use super::{D3D_SHADER_MODEL_6_5, D3D_SHADER_MODEL_6_6, D3D_SHADER_MODEL_6_7};
+        assert_eq!(
+            super::shader_model_warning(Some(D3D_SHADER_MODEL_6_6.0), None),
+            None
+        );
+        assert_eq!(
+            super::shader_model_warning(Some(D3D_SHADER_MODEL_6_7.0), None),
+            None
+        );
+        let low = super::shader_model_warning(Some(D3D_SHADER_MODEL_6_5.0), None).unwrap();
+        assert!(low.contains("0xc00") && low.contains("Agility SDK"));
+        let err = super::shader_model_warning(None, Some("E_INVALIDARG")).unwrap();
+        assert!(err.contains("E_INVALIDARG") && err.contains("Agility SDK"));
+    }
+}
+
+/// Checks whether the D3D12 device supports Shader Model 6.6 (needed for
+/// directly indexed descriptor heaps, root signature flags `0xc00`) and logs
+/// an actionable warning otherwise (e.g. Windows 10 22H2 without Agility SDK).
+fn check_shader_model_support(device: &ID3D12Device) {
+    let mut data = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    // SAFETY: the feature ID, struct and size match D3D12's contract.
+    let res = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_MODEL,
+            (&raw mut data).cast(),
+            size_of_val(&data) as u32,
+        )
+    };
+    let warning = match res {
+        Ok(()) => shader_model_warning(Some(data.HighestShaderModel.0), None),
+        Err(e) => shader_model_warning(None, Some(&e.to_string())),
+    };
+    if let Some(warning) = warning {
+        tracing::warn!("{warning}");
+    }
+}
+
+/// Actionable warning when the host D3D12 runtime/driver reports below SM 6.6.
+fn shader_model_warning(supported: Option<i32>, err: Option<&str>) -> Option<String> {
+    match supported {
+        Some(sm) if sm >= D3D_SHADER_MODEL_6_6.0 => None,
+        Some(sm) => Some(format!(
+            "host D3D12 HighestShaderModel={sm:#x} is below SM 6.6 ({:#x}): root signature flags 0xc00 (directly indexed heaps) require Windows 11 or Windows 10 22H2 with D3D12 Agility SDK and an SM 6.6 GPU driver",
+            D3D_SHADER_MODEL_6_6.0
+        )),
+        None => Some(format!(
+            "D3D12 Shader Model 6.6 check failed ({}): root signature flags 0xc00 (directly indexed heaps) require Windows 11 or Windows 10 22H2 with D3D12 Agility SDK and an SM 6.6 GPU driver",
+            err.unwrap_or("unknown error")
+        )),
     }
 }
 
