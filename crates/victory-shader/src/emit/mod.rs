@@ -226,6 +226,16 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
+/// Optimization mask used without a process override.
+pub const fn default_shader_opt() -> u32 {
+    bitcode::opt::DEFAULT
+}
+
+/// Float optimization mask for an adapter without a process override.
+pub fn default_host_float(rdna: bool, nvidia: bool) -> u32 {
+    lower::resolve_host_rdna(None, rdna, nvidia)
+}
+
 /// Which of the console's float instructions are written as native host
 /// operations instead of spelled out in portable operations every host agrees
 /// on: all of [`rdna`] on AMD RDNA ([`set_host_rdna`]), [`rdna::NVIDIA`] on

@@ -154,6 +154,8 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Report the runtime build and compiled capabilities.
+    BuildInfo,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -231,6 +233,14 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        Command::BuildInfo => {
+            println!("version={}", env!("CARGO_PKG_VERSION"));
+            if let Some(commit) = option_env!("DEVIANT_COMMIT") {
+                println!("commit={commit}");
+            }
+            println!("diagnostics={}", cfg!(all(windows, feature = "diagnostics")));
+            Ok(())
+        }
     }
 }
 

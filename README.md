@@ -110,6 +110,28 @@ Selected runs reported no `nvlddmkm` events, but that is not proof of crash-free
 
 ## Build and run
 
+### deVIant Launcher
+
+The native Windows launcher configures a compatible game package, selects
+Series S or Series X, and starts the runtime with hardware Direct3D 12.
+It can use a `victory.exe` next to the launcher or detect local Cargo
+builds, including `target/diag` and `target/release`.
+
+```powershell
+cargo build --locked --release -p victory -p deviant-launcher
+.\target\release\deviant-launcher.exe
+```
+
+On first launch, choose the package and separate directories for the
+shader cache and persistent user data, then validate the configuration.
+Series S is the initial profile. The launcher shows adapter capabilities,
+streams runtime output, and prepares shader and pipeline caches using the
+same CLI as a direct run. Public diagnostics use selected system and
+runtime fields. Raw output and paths stay in local logs.
+
+See [the launcher guide](docs/deviant-launcher.md) for storage, validation,
+and experimental pre-release packaging.
+
 ### Requirements
 
 - Windows x64 (Windows 10/11), with a Direct3D 12-compatible driver.

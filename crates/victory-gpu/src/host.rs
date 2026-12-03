@@ -901,7 +901,7 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            device = Some(crate::capabilities::default_device()?);
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
@@ -930,23 +930,15 @@ fn create() -> windows::core::Result<Host> {
         }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
-        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        if device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
-            .is_ok()
-        {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
-            victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
-            // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
-            let amd = crate::indirect::amd(&device);
-            victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
-            victory_shader::emit::set_host_nvidia(crate::indirect::nvidia(&device));
+        let waves = crate::capabilities::waves(&device);
+        if let Some((min, max)) = waves {
+            tracing::info!(min, max, "host wave lanes");
+            victory_shader::emit::set_host_max_wave(max);
+            let vendor = crate::capabilities::vendor_id(&device);
+            victory_shader::emit::set_host_rdna(crate::capabilities::is_rdna(vendor, waves));
+            victory_shader::emit::set_host_nvidia(vendor == Some(0x10de));
         }
-        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
-        let barycentrics = device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
-            .is_ok()
-            && o3.BarycentricsSupported.as_bool();
+        let barycentrics = crate::capabilities::barycentrics(&device).unwrap_or(false);
         // The diagnostics switch leaves the original path available for
         // comparing the same scene and settings on one adapter.
         let triangle_inputs = !barycentrics
@@ -4056,31 +4048,7 @@ impl Host {
     pub(crate) fn mesh_shaders(&self) -> bool {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            // SAFETY: each query writes its own structure of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS7,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-                    && self
-                        .device
-                        .CheckFeatureSupport(
-                            D3D12_FEATURE_SHADER_MODEL,
-                            (&raw mut model).cast(),
-                            size_of_val(&model) as u32,
-                        )
-                        .is_ok()
-            };
-            let mesh = ok
-                && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+            let mesh = crate::capabilities::native_mesh(&self.device);
             tracing::info!(mesh, "host mesh shader support");
             mesh
         })
