@@ -51,9 +51,8 @@ impl Config {
             .clone()
             .unwrap_or_else(|| PathBuf::from("victory.toml"));
         let file = if path.is_file() {
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            Some((path, text))
+            let parsed = Self::read_file(&path)?;
+            Some((path, parsed))
         } else if let Some(p) = explicit {
             anyhow::bail!(
                 "VICTORY_CONFIG points at {}, which does not exist",
@@ -63,14 +62,23 @@ impl Config {
             None
         };
         let (source, parsed) = match file {
-            Some((path, text)) => {
-                let parsed: FileConfig =
-                    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-                (Some(path), parsed)
-            }
+            Some((path, parsed)) => (Some(path), parsed),
             None => (None, FileConfig::default()),
         };
         Self::resolve(parsed.paths, source, |k| std::env::var_os(k))
+    }
+
+    /// Reads an explicitly selected config for import, isolated from this process's environment.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        Self::resolve(Self::read_file(path)?.paths, Some(path.to_owned()), |_| {
+            None
+        })
+    }
+
+    fn read_file(path: &Path) -> Result<FileConfig> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
     fn resolve(

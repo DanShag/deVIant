@@ -3,6 +3,7 @@ use super::*;
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
+        self.tick(ctx);
         let ru = self.settings.russian;
         let busy = self.work.is_some();
         let working = matches!(self.work, Some(Work::Run(_) | Work::Clear));
@@ -12,7 +13,7 @@ impl eframe::App for Launcher {
         }
 
         SidePanel::left("navigation")
-            .exact_width(197.0)
+            .exact_width(164.0)
             .resizable(false)
             .frame(
                 Frame::new()
@@ -21,17 +22,9 @@ impl eframe::App for Launcher {
                     .inner_margin(Margin::same(13)),
             )
             .show(ctx, |ui| {
-                ui.add_space(13.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(9.0);
-                    logo(ui, &self.logo, 130.0);
-                });
-                ui.add_space(7.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(9.0);
-                    caption(ui, "Xbox Series Compatibility");
-                });
-                ui.add_space(17.0);
+                ui.add_space(9.0);
+                ui.strong("deVIant Launcher");
+                ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(9.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -39,16 +32,22 @@ impl eframe::App for Launcher {
                     let (en, ru_label, icon) = page.description();
                     if nav(ui, tr(ru, en, ru_label), icon, self.page == page).clicked() {
                         self.page = page;
-                        if page == Page::Cache && self.cache.is_none() {
+                        if page == Page::Storage && self.cache.is_none() {
                             self.refresh_cache(ctx);
                         }
                     }
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    caption(
-                        ui,
-                        format!("deVIant Launcher  {}", env!("CARGO_PKG_VERSION")),
-                    );
+                    if ui
+                        .link(format!(
+                            "{} · {}",
+                            tr(ru, "About", "О программе"),
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .clicked()
+                    {
+                        self.about_open = true;
+                    }
                     ui.separator();
                 });
             });
@@ -83,34 +82,53 @@ impl eframe::App for Launcher {
                     .id_salt(self.page as u8)
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
-                        Page::Overview => self.overview(ui, ctx),
-                        Page::Graphics => self.graphics(ui, busy),
-                        Page::Compatibility => self.compatibility(ui, ctx),
-                        Page::Cache => self.cache_page(ui, ctx),
+                        Page::Home => self.overview(ui, ctx),
+                        Page::System => self.compatibility(ui, ctx),
+                        Page::Storage => self.cache_page(ui, ctx),
                         Page::Diagnostics => self.diagnostics(ui, ctx),
-                        Page::Advanced => self.advanced(ui, busy),
                         Page::Settings => self.settings(ui, ctx, busy),
-                        Page::About => self.about(ui),
                     });
             });
 
+        if self.about_open {
+            let mut open = true;
+            Window::new(tr(ru, "About deVIant", "О deVIant"))
+                .open(&mut open)
+                .default_width(420.0)
+                .collapsible(false)
+                .show(ctx, |ui| self.about(ui));
+            self.about_open = open;
+        }
+        if self.confirm_restore {
+            self.restore_dialog(ctx, busy);
+        }
         if self.confirm_clear {
             let mut open = true;
             Window::new(tr(ru, "Clear shader cache?", "Очистить кэш шейдеров?")).collapsible(false).resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO).default_width(385.0).open(&mut open).show(ctx, |ui| {
                     ui.label(tr(ru, "This deletes translated shaders and cached pipelines. Future runs may compile them again.",
                         "Будут удалены переведённые шейдеры и кэш пайплайнов. При следующем запуске они могут компилироваться заново."));
+                    ui.horizontal_wrapped(|ui| {
+                        for (kind, label) in [
+                            (storage::CacheKind::Both, tr(ru,"Both","Оба")),
+                            (storage::CacheKind::Shaders, tr(ru,"Shaders","Шейдеры")),
+                            (storage::CacheKind::Pipelines, tr(ru,"Pipelines","Пайплайны")),
+                        ] {
+                            ui.selectable_value(&mut self.clear_kind, kind, label);
+                        }
+                    });
                     ui.add_space(7.0);
                     ui.horizontal(|ui| {
                         if ui.button(tr(ru, "Cancel", "Отмена")).clicked() {
                             self.confirm_clear = false;
                         }
-                        if ui.add_enabled(!busy && !self.scanning, primary(tr(ru, "Clear cache", "Очистить кэш"))).clicked()
+                        if ui.add_enabled(!busy && !self.scanning && self.valid, primary(tr(ru, "Clear cache", "Очистить кэш"))).clicked()
                             && let Some(prepared) = self.prepared.clone()
                         {
                             self.confirm_clear = false;
                             self.work(Work::Clear);
-                            self.task(ctx, move || Event::Clear(storage::clear_shaders(&prepared.layout)));
+                            let kind = self.clear_kind;
+                            self.task(ctx, move || Event::Clear(storage::clear_cache(&prepared.layout, kind)));
                         }
                     });
                 });
@@ -136,19 +154,64 @@ fn flag(value: Option<bool>, ru: bool) -> &'static str {
 impl Launcher {
     fn overview(&mut self, ui: &mut Ui, ctx: &Context) {
         let ru = self.settings.russian;
-        ui.label(
-            RichText::new(tr(ru, "Overview", "Обзор"))
-                .size(19.0)
-                .strong(),
-        );
-        ui.add_space(5.0);
+        let idle = self.work.is_none();
+        logo(ui, &self.logo, 184.0);
+        caption(ui, "Xbox Series Compatibility Layer");
+        ui.add_space(11.0);
         card(ui, |ui| {
-            ui.add_space(6.0);
-            logo(ui, &self.logo, 215.0);
-            ui.add_space(1.0);
-            ui.label(RichText::new("Xbox Series Compatibility Layer").size(17.0));
-            caption(ui, tr(ru, "Experimental build", "Экспериментальная сборка"));
-            ui.add_space(12.0);
+            ui.label(
+                RichText::new(tr(ru, "Game & runtime", "Игра и runtime"))
+                    .size(18.0)
+                    .strong(),
+            );
+            self.path_row(ui, ctx, Field::Game, idle);
+            self.path_row(ui, ctx, Field::Runtime, idle);
+            self.runtime_choice(ui, idle);
+            if let Some(p) = &self.prepared {
+                let version = p.build.version.as_deref().unwrap_or("—");
+                let hash = p.build.commit.as_deref().map_or("—", |hash| &hash[..8]);
+                caption(
+                    ui,
+                    format!(
+                        "victory {version} · {hash} · {}",
+                        match p.build.diagnostics {
+                            Some(true) => "Diagnostics",
+                            Some(false) => "Standard",
+                            None => "—",
+                        }
+                    ),
+                );
+                if p.newer.is_some() {
+                    caption(
+                        ui,
+                        tr(
+                            ru,
+                            "A newer build is available in the runtime list",
+                            "В списке есть более свежая сборка",
+                        ),
+                    );
+                }
+            }
+        });
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                key_value(ui, tr(ru, "Preset", "Пресет"), self.settings.preset.label());
+                ui.separator();
+                key_value(
+                    ui,
+                    tr(ru, "Console", "Консоль"),
+                    self.settings.console.label(),
+                );
+                ui.separator();
+                key_value(ui, "API", if self.warp() { "WARP" } else { "Direct3D 12" });
+                if ui
+                    .link(tr(ru, "Edit in Settings", "Изменить в настройках"))
+                    .clicked()
+                {
+                    self.page = Page::Settings;
+                }
+            });
+            ui.separator();
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(self.ready(), primary(tr(ru, "Launch", "Запустить")))
@@ -158,93 +221,83 @@ impl Launcher {
                 }
                 if ui
                     .add_enabled(
-                        self.work.is_none(),
-                        Button::new(tr(ru, "Open Game", "Выбрать игру")),
+                        idle,
+                        Button::new(tr(
+                            ru,
+                            "Auto Configure (Recommended)",
+                            "Автонастройка (рекомендуется)",
+                        )),
                     )
                     .clicked()
                 {
-                    self.pick(ctx, Field::Game);
+                    self.detect(ctx, true);
                 }
-                if ui
-                    .add_enabled(
-                        self.work.is_none(),
-                        Button::new(tr(ru, "Auto Detect", "Автопоиск")),
-                    )
-                    .clicked()
+                if self.undo.is_some()
+                    && ui
+                        .add_enabled(idle, Button::new(tr(ru, "Undo", "Отменить изменения")))
+                        .clicked()
+                    && let Some(previous) = self.undo.take()
                 {
-                    self.detect(ctx);
-                }
-                if ui
-                    .add_enabled(
-                        self.work.is_none(),
-                        Button::new(tr(ru, "Validate Configuration", "Проверить конфигурацию")),
-                    )
-                    .clicked()
-                {
-                    self.validate(ctx);
+                    self.settings = previous;
+                    self.invalidate();
                 }
             });
-            if let Some(newer) = self.prepared.as_ref().and_then(|p| p.newer.as_ref()) {
-                ui.colored_label(
-                    AMBER,
-                    format!(
-                        "{} {}",
-                        tr(ru, "Newer runtime found:", "Найдена сборка новее:"),
-                        path_text(newer)
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .link(tr(
+                        ru,
+                        "Shader precompilation",
+                        "Предварительная компиляция",
+                    ))
+                    .clicked()
+                {
+                    self.page = Page::Storage;
+                    self.refresh_cache(ctx);
+                }
+                if let Some(Ok(cache)) = &self.cache {
+                    caption(ui, storage::size(cache.bytes));
+                }
+            });
+            if self.why {
+                caption(
+                    ui,
+                    tr(
+                        ru,
+                        "Series S uses the lower console profile. The runtime selects GPU capabilities automatically. Practical compatibility depends on the build and hardware.",
+                        "Профиль Series S уменьшает нагрузку. Runtime сам выбирает графический путь. Практическая совместимость зависит от сборки и оборудования.",
                     ),
                 );
             }
-            if self.first_run {
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    caption(
-                        ui,
-                        tr(
-                            ru,
-                            "Choose the game, runtime and storage to finish first-time setup.",
-                            "Выберите папку игры, сборку и каталоги для завершения настройки.",
-                        ),
-                    );
-                    if ui.link(tr(ru, "Open setup", "Открыть мастер")).clicked() {
-                        self.page = Page::Settings;
-                    }
-                });
+            if self.first_run && self.settings.paths.game_dir.as_os_str().is_empty() {
+                caption(
+                    ui,
+                    tr(
+                        ru,
+                        "Choose the folder containing your game package to continue.",
+                        "Для начала укажите папку с пакетом игры.",
+                    ),
+                );
+            }
+            if !self.preset_allowed(self.settings.preset) {
+                ui.colored_label(
+                    AMBER,
+                    tr(
+                        ru,
+                        "This preset requires a supported adapter and runtime build.",
+                        "Для этого пресета требуется поддерживаемый GPU и сборка runtime.",
+                    ),
+                );
+            }
+            if let Some(error) = &self.initial_error {
+                ui.colored_label(ERROR, error);
+            }
+            if !self.valid
+                && let Some(error) = &self.error
+            {
+                ui.colored_label(ERROR, error);
             }
         });
-        ui.add_space(5.0);
-        card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                key_value(
-                    ui,
-                    tr(ru, "CONSOLE PROFILE", "ПРОФИЛЬ КОНСОЛИ"),
-                    self.settings.console.label(),
-                );
-                ui.separator();
-                key_value(
-                    ui,
-                    "API",
-                    if self.warp() {
-                        "Direct3D 12 · WARP"
-                    } else {
-                        "Direct3D 12"
-                    },
-                );
-                ui.separator();
-                let build = self
-                    .prepared
-                    .as_ref()
-                    .and_then(|b| b.build.version.as_deref())
-                    .unwrap_or("—");
-                let commit = self
-                    .prepared
-                    .as_ref()
-                    .and_then(|b| b.build.commit.as_deref())
-                    .map_or("", |v| &v[..8]);
-                key_value(ui, "RUNTIME", format!("{build} {commit}").trim());
-            });
-        });
-        ui.add_space(5.0);
-        if ui.available_width() >= 595.0 {
+        if ui.available_width() >= 540.0 {
             ui.columns(2, |cols| {
                 self.overview_hardware(&mut cols[0]);
                 self.overview_activity(&mut cols[1]);
@@ -253,41 +306,53 @@ impl Launcher {
             self.overview_hardware(ui);
             self.overview_activity(ui);
         }
-        if let Some(error) = &self.initial_error {
-            ui.colored_label(ERROR, error);
-            caption(
-                ui,
-                tr(
-                    ru,
-                    "Validation will save the repaired launcher settings.",
-                    "Успешная проверка сохранит исправленные настройки.",
-                ),
+        if let Some(run) = &self.last_run {
+            let (failed, code, seconds) = (
+                run.failed,
+                run.exception.unwrap_or(run.code as u32),
+                run.seconds,
             );
-        }
-        if let Some(error) = &self.error {
             card(ui, |ui| {
-                ui.colored_label(ERROR, error);
+                if failed {
+                    ui.colored_label(
+                        ERROR,
+                        tr(
+                            ru,
+                            "The last game process ended unexpectedly",
+                            "Прошлый запуск завершился аварийно",
+                        ),
+                    );
+                    caption(ui, format!("0x{code:08X} · {seconds:.1} s"));
+                } else {
+                    ui.label(format!(
+                        "{} · {seconds:.1} s",
+                        tr(ru, "Game process ended", "Процесс игры завершён")
+                    ));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .link(tr(ru, "Open Diagnostics", "Открыть диагностику"))
+                        .clicked()
+                    {
+                        self.page = Page::Diagnostics;
+                    }
+                    if failed
+                        && self.good.is_some()
+                        && ui
+                            .link(tr(
+                                ru,
+                                "Restore known good",
+                                "Восстановить рабочую конфигурацию",
+                            ))
+                            .clicked()
+                    {
+                        self.confirm_restore = true;
+                    }
+                    if failed && ui.add_enabled(idle, Button::new("Compatibility")).clicked() {
+                        self.apply_preset(Preset::Compatibility);
+                    }
+                });
             });
-        }
-        if self.gpu.as_ref().is_some_and(Result::is_err) && !self.warp() {
-            ui.colored_label(
-                ERROR,
-                tr(
-                    ru,
-                    "The default adapter could not open D3D12 FL 12.0.",
-                    "На адаптере по умолчанию недоступен D3D12 FL 12.0.",
-                ),
-            );
-        }
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            ui.colored_label(
-                ERROR,
-                tr(
-                    ru,
-                    "The CPU does not expose AVX2, which the runtime requires.",
-                    "Процессор не предоставляет AVX2, необходимый для runtime.",
-                ),
-            );
         }
     }
 
@@ -318,7 +383,7 @@ impl Launcher {
                 .link(tr(ru, "Adapter capabilities", "Возможности адаптера"))
                 .clicked()
             {
-                self.page = Page::Compatibility;
+                self.page = Page::System;
             }
         });
     }
@@ -337,17 +402,8 @@ impl Launcher {
         });
     }
 
-    fn graphics(&mut self, ui: &mut Ui, busy: bool) {
+    pub(super) fn graphics(&mut self, ui: &mut Ui, busy: bool) {
         let ru = self.settings.russian;
-        heading(
-            ui,
-            tr(ru, "Graphics", "Графика"),
-            tr(
-                ru,
-                "Console profile and host renderer",
-                "Профиль консоли и рендерер",
-            ),
-        );
         ui.add_enabled_ui(!busy, |ui| {
             card(ui, |ui| self.profile(ui));
         });
@@ -418,7 +474,7 @@ impl Launcher {
                 } else {
                     self.settings.overrides.insert(key.into(), selected);
                 }
-                self.invalidate();
+                self.settings.preset = Preset::Custom;
                 self.persist_preferences();
             }
         });
@@ -434,7 +490,7 @@ impl Launcher {
             }
         });
         if self.settings.console != previous {
-            self.invalidate();
+            self.settings.preset = Preset::Custom;
             self.persist_preferences();
         }
         caption(
@@ -458,6 +514,33 @@ impl Launcher {
                 "Возможности адаптера Direct3D 12 по умолчанию",
             ),
         );
+
+        if let Some(system) = &self.system {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(cpu) = &self.cpu {
+                    ui.strong(cpu);
+                }
+                caption(
+                    ui,
+                    format!(
+                        "{} / {}",
+                        system.cores.map_or("?".into(), |n| n.to_string()),
+                        system.threads
+                    ),
+                );
+                if let Some((total, free)) = system.memory {
+                    caption(
+                        ui,
+                        format!(
+                            "RAM {} / {} {}",
+                            storage::size(free),
+                            storage::size(total),
+                            tr(ru, "available", "доступно")
+                        ),
+                    );
+                }
+            });
+        }
         if ui
             .add_enabled(
                 self.gpu.is_some() && self.work.is_none(),
@@ -505,6 +588,15 @@ impl Launcher {
                     ui,
                     tr(ru, "ADAPTER", "АДАПТЕР"),
                     RichText::new(&hw.name).strong(),
+                );
+                caption(
+                    ui,
+                    format!(
+                        "Feature Level {} · UMA {} · DXR {}",
+                        hw.feature_level,
+                        flag(hw.uma, ru),
+                        flag(hw.ray_tracing, ru)
+                    ),
                 );
                 Grid::new("gpu features")
                     .num_columns(2)
@@ -602,7 +694,7 @@ impl Launcher {
         let idle = self.work.is_none() && !self.scanning;
         heading(
             ui,
-            tr(ru, "Shader Cache", "Кэш шейдеров"),
+            tr(ru, "Storage", "Хранилище"),
             tr(
                 ru,
                 "Inspect, prepare and clear derived shader data",
@@ -611,6 +703,62 @@ impl Launcher {
         );
         card(ui, |ui| {
             self.path_row(ui, ctx, Field::Cache, idle);
+            self.path_row(ui, ctx, Field::Data, idle);
+            self.path_row(ui, ctx, Field::Logs, idle);
+            if let Some(system) = std::env::var_os("SystemDrive") {
+                let root = PathBuf::from(system).join(std::path::MAIN_SEPARATOR_STR);
+                if [
+                    &self.settings.paths.cache_dir,
+                    &self.settings.paths.data_dir,
+                ]
+                .iter()
+                .any(|p| storage::runtime_path(p).starts_with(&root))
+                {
+                    ui.colored_label(AMBER, tr(ru,"Bulk data is on the system drive. Select an alternate directory if space is limited.",
+                        "Объёмные данные размещены на системном диске. При нехватке места выберите другой каталог."));
+                }
+            }
+
+            if ui
+                .add_enabled(
+                    idle && self.valid,
+                    Button::new(tr(ru, "Back up saves…", "Резервная копия сохранений…")),
+                )
+                .clicked()
+            {
+                self.backup(ctx);
+            }
+            for detail in &self.storage_detail {
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} / {} {}",
+                        detail.name,
+                        storage::size(detail.bytes),
+                        storage::size(detail.free),
+                        tr(ru, "free", "свободно")
+                    ))
+                    .small()
+                    .color(MUTED),
+                )
+                .on_hover_text(detail.path.display().to_string());
+            }
+
+            if let Some(p) = &self.prepared {
+                caption(
+                    ui,
+                    format!(
+                        "{} · {} | {} · {}",
+                        tr(ru, "Free for cache", "Свободно для кэша"),
+                        storage::size(p.layout.cache_free),
+                        tr(ru, "Free for saves", "Свободно для сохранений"),
+                        storage::size(p.layout.data_free)
+                    ),
+                );
+                if p.layout.cache_free < storage::GIB {
+                    ui.colored_label(AMBER, tr(ru,"Less than 1 GiB for cache growth. Precompilation may need a larger drive.",
+                        "Для роста кэша доступно меньше 1 ГиБ. Предварительной компиляции может потребоваться другой диск."));
+                }
+            }
             match &self.cache {
                 Some(Ok(cache)) => {
                     ui.horizontal_wrapped(|ui| {
@@ -645,8 +793,8 @@ impl Launcher {
         card(ui, |ui| {
             ui.strong(tr(
                 ru,
-                "Prepare shaders and pipelines",
-                "Подготовить шейдеры и пайплайны",
+                "Shader Cache & Precompilation",
+                "Кэш и предварительная компиляция",
             ));
             caption(
                 ui,
@@ -671,7 +819,7 @@ impl Launcher {
                 if ui
                     .add_enabled(
                         self.ready() && warm,
-                        Button::new(tr(ru, "Warm pipelines", "Прогреть пайплайны")),
+                        Button::new(tr(ru, "Warm Pipeline Cache", "Прогреть кэш пайплайнов")),
                     )
                     .clicked()
                 {
@@ -680,6 +828,65 @@ impl Launcher {
             });
             if matches!(self.work, Some(Work::Run(Job::Shaders | Job::Warm))) {
                 self.job_progress(ui, ctx);
+                if ui
+                    .button(tr(ru, "Cancel operation", "Отменить операцию"))
+                    .clicked()
+                {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+
+            if matches!(self.used, Some((Job::Shaders | Job::Warm, _))) {
+                if let Some(exit) = &self.last_exit {
+                    caption(
+                        ui,
+                        format!("{} · {:.1} s", exit.status, exit.elapsed.as_secs_f32()),
+                    );
+                }
+                if let Some((compiled, failed)) = self.live.lock().unwrap().shader_summary {
+                    caption(
+                        ui,
+                        format!(
+                            "{} {compiled} · {} {}",
+                            tr(ru, "In cache", "В кэше"),
+                            tr(ru, "Refused", "Отказы"),
+                            failed.map_or("—".into(), |f| f.to_string())
+                        ),
+                    );
+                }
+                if let Some((made, refused, crashed)) = self.live.lock().unwrap().warm_summary {
+                    caption(
+                        ui,
+                        format!(
+                            "{} {made} · {} {refused} · {} {crashed}",
+                            tr(ru, "Made", "Собрано"),
+                            tr(ru, "Refused", "Отказы"),
+                            tr(ru, "Worker exits", "Сбои процессов")
+                        ),
+                    );
+                }
+                if ui
+                    .link(tr(ru, "Detailed log", "Подробный журнал"))
+                    .clicked()
+                {
+                    self.page = Page::Diagnostics;
+                }
+            }
+            if ui
+                .add_enabled(
+                    self.work.is_none(),
+                    Checkbox::new(
+                        &mut self.settings.precompile,
+                        tr(
+                            ru,
+                            "Precompile before launch when the cache key changes",
+                            "Компилировать перед запуском при смене ключа кэша",
+                        ),
+                    ),
+                )
+                .changed()
+            {
+                self.persist_preferences();
             }
         });
         card(ui, |ui| {
@@ -688,10 +895,11 @@ impl Launcher {
                 "Clear derived shader data",
                 "Очистка производных данных",
             ));
-            let managed = self
-                .prepared
-                .as_ref()
-                .is_some_and(|p| p.layout.managed_cache)
+            let managed = self.valid
+                && self
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|p| p.layout.managed_cache)
                 && self
                     .cache
                     .as_ref()

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -45,6 +47,55 @@ pub enum Behavior {
     Minimize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Preset {
+    #[default]
+    Recommended,
+    Compatibility,
+    Performance,
+    NativeHardware,
+    Custom,
+}
+
+impl Preset {
+    pub const ALL: [Self; 5] = [
+        Self::Recommended,
+        Self::Compatibility,
+        Self::Performance,
+        Self::NativeHardware,
+        Self::Custom,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recommended => "Recommended (Auto)",
+            Self::Compatibility => "Compatibility",
+            Self::Performance => "Performance",
+            Self::NativeHardware => "Native Hardware",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn apply(self, settings: &mut Settings) {
+        settings.preset = self;
+        settings.preset_revision = 1;
+        if self == Self::Custom {
+            return;
+        }
+        settings.console = Console::SeriesS;
+        settings.overrides.clear();
+        // These are the measured Pascal defaults, also used without overrides by modern builds.
+        if self == Self::Performance {
+            settings
+                .overrides
+                .insert("VICTORY_SHADER_OPT".into(), "127".into());
+            settings
+                .overrides
+                .insert("VICTORY_RDNA_FLOAT".into(), "7".into());
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Paths {
@@ -63,6 +114,25 @@ pub struct Settings {
     pub console: Console,
     pub behavior: Behavior,
     pub overrides: BTreeMap<String, String>,
+    pub runtimes: Vec<PathBuf>,
+    pub preset: Preset,
+    pub preset_revision: u32,
+    pub precompile: bool,
+    pub advanced: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KnownGood {
+    pub settings: Settings,
+    pub runtime_hash: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub code: i32,
+    pub seconds: f64,
+    pub exception: Option<u32>,
+    pub failed: bool,
 }
 
 pub struct Store {
@@ -102,12 +172,49 @@ impl Store {
 
     pub fn load(&self) -> Result<Option<Settings>> {
         match fs::read_to_string(self.root.join("launcher.toml")) {
-            Ok(text) => Ok(Some(
-                toml::from_str(&text).context("invalid launcher.toml")?,
-            )),
+            Ok(text) => {
+                let mut settings: Settings =
+                    toml::from_str(&text).context("invalid launcher.toml")?;
+                if settings.preset_revision == 0
+                    && (settings.console != Console::SeriesS || !settings.overrides.is_empty())
+                {
+                    settings.preset = Preset::Custom;
+                }
+                Ok(Some(settings))
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    pub fn last_run(&self) -> Result<Option<RunSummary>> {
+        match fs::read_to_string(self.root.join("last-run.toml")) {
+            Ok(text) => Ok(Some(toml::from_str(&text)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn save_run(&self, run: &RunSummary) -> Result<()> {
+        atomic(
+            &self.root.join("last-run.toml"),
+            toml::to_string_pretty(run)?.as_bytes(),
+        )
+    }
+
+    pub fn good(&self) -> Result<Option<KnownGood>> {
+        match fs::read_to_string(self.root.join("last-known-good.toml")) {
+            Ok(text) => Ok(Some(toml::from_str(&text)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn save_good(&self, good: &KnownGood) -> Result<()> {
+        atomic(
+            &self.root.join("last-known-good.toml"),
+            toml::to_string_pretty(good)?.as_bytes(),
+        )
     }
 
     pub fn save(&self, settings: &Settings) -> Result<()> {
@@ -145,6 +252,8 @@ pub fn write_runtime_config(root: &Path, paths: &Paths) -> Result<PathBuf> {
 
 pub fn import_runtime_settings() -> Result<Settings> {
     let cfg = victory_core::Config::load()?;
+    let explicit = cfg.source.is_some();
+    let use_path = |key| explicit || std::env::var_os(key).is_some_and(|v| !v.is_empty());
     let base = std::env::current_dir()?;
     let absolute = |path: PathBuf| {
         if path.is_absolute() {
@@ -156,10 +265,28 @@ pub fn import_runtime_settings() -> Result<Settings> {
     Ok(Settings {
         paths: Paths {
             game_dir: cfg.game_dir.map(&absolute).unwrap_or_default(),
-            cache_dir: absolute(cfg.cache_dir),
-            data_dir: absolute(cfg.data_dir),
+            cache_dir: if use_path("VICTORY_CACHE_DIR") {
+                absolute(cfg.cache_dir)
+            } else {
+                PathBuf::new()
+            },
+            data_dir: if use_path("VICTORY_DATA_DIR") {
+                absolute(cfg.data_dir)
+            } else {
+                PathBuf::new()
+            },
         },
         ..Settings::default()
+    })
+}
+
+pub fn import_file(path: &Path) -> Result<Paths> {
+    let cfg = victory_core::Config::from_file(path)?;
+    let base = path.parent().context("config file has no parent")?;
+    Ok(Paths {
+        game_dir: cfg.game_dir.map_or_else(PathBuf::new, |p| base.join(p)),
+        cache_dir: base.join(cfg.cache_dir),
+        data_dir: base.join(cfg.data_dir),
     })
 }
 
@@ -192,6 +319,7 @@ pub fn find_runtimes() -> Vec<PathBuf> {
     paths
 }
 
+#[derive(Clone)]
 pub struct Layout {
     pub paths: Paths,
     pub title: PathBuf,
@@ -199,6 +327,78 @@ pub struct Layout {
     pub cache_free: u64,
     pub data_free: u64,
     pub managed_cache: bool,
+}
+
+/// The title mounts this path as a console drive. Keep DOS semantics for
+/// ordinary DOS and UNC paths after using canonical paths for safety checks.
+pub fn runtime_path(path: &Path) -> PathBuf {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let prefix: Vec<_> = r"\\?\".encode_utf16().collect();
+    let Some(rest) = wide.strip_prefix(prefix.as_slice()) else {
+        return path.to_owned();
+    };
+    let unc: Vec<_> = r"UNC\".encode_utf16().collect();
+    if let Some(tail) = rest.strip_prefix(unc.as_slice()) {
+        let mut out: Vec<_> = r"\\".encode_utf16().collect();
+        out.extend(tail);
+        return OsString::from_wide(&out).into();
+    }
+    if rest.len() >= 3
+        && rest[1..3] == [58, 92]
+        && u8::try_from(rest[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+    {
+        return OsString::from_wide(rest).into();
+    }
+    path.to_owned()
+}
+
+pub fn recommend_storage(settings: &mut Settings, repair_cache: bool) {
+    if !settings.paths.game_dir.is_absolute() {
+        return;
+    }
+    let volumes = platform::fixed_volumes();
+    let game_volume = settings.paths.game_dir.ancestors().last();
+    let game_volume = game_volume.map(runtime_path);
+    let primary = volumes
+        .iter()
+        .filter(|v| !v.system && v.free >= GIB)
+        .find(|v| game_volume.as_ref().is_some_and(|p| p.eq(&v.root)))
+        .or_else(|| {
+            volumes
+                .iter()
+                .filter(|v| !v.system && v.free >= GIB)
+                .max_by_key(|v| v.free)
+        });
+    let system_cache = volumes
+        .iter()
+        .any(|v| v.system && runtime_path(&settings.paths.cache_dir).starts_with(&v.root));
+    let default = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("victory"));
+    if let Some(volume) = primary {
+        let root = volume.root.join("deVIant");
+        if settings.paths.cache_dir.as_os_str().is_empty() || (repair_cache && system_cache) {
+            settings.paths.cache_dir = root.join("cache");
+        }
+        if settings.paths.data_dir.as_os_str().is_empty() {
+            settings.paths.data_dir = root.join("data");
+        }
+        if settings.logs.as_os_str().is_empty() {
+            let logs = volumes
+                .iter()
+                .filter(|v| !v.system && v.root != volume.root && v.free >= GIB)
+                .max_by_key(|v| v.free)
+                .unwrap_or(volume);
+            settings.logs = logs.root.join("deVIant-logs");
+        }
+    } else if let Some(default) = default {
+        if settings.paths.cache_dir.as_os_str().is_empty() {
+            settings.paths.cache_dir = default.join("cache");
+        }
+        if settings.paths.data_dir.as_os_str().is_empty() {
+            settings.paths.data_dir = default.join("data");
+        }
+    }
 }
 
 fn canonical_destination(path: &Path) -> Result<PathBuf> {
@@ -292,9 +492,9 @@ pub fn layout(settings: &Settings, root: &Path) -> Result<Layout> {
     let cache_free = writable(&cache)?;
     let data_free = writable(&data)?;
     let logs_free = writable(&logs)?;
-    // Loader writes a prepared image plus DLLs; leave specific headroom for
-    // translations and a driver pipeline cache. This is a launcher estimate.
-    let minimum = fs::metadata(&title)?.len().saturating_mul(2).max(GIB);
+    // Reserve room to prepare the title image and its DLLs. Shader-cache space is a
+    // separate, workload-dependent estimate shown in Storage.
+    let minimum = fs::metadata(&title)?.len().saturating_mul(2).max(256 << 20);
     ensure!(
         cache_free >= minimum,
         "cache disk needs at least {} free",
@@ -358,6 +558,96 @@ pub struct CacheStats {
     pub managed: bool,
 }
 
+pub struct StorageDetail {
+    pub name: &'static str,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub free: u64,
+}
+
+pub fn storage_details(paths: &Paths, logs: &Path) -> Vec<StorageDetail> {
+    let logs = if logs.as_os_str().is_empty() {
+        paths.data_dir.join("launcher-logs")
+    } else {
+        logs.to_owned()
+    };
+    let mut groups = vec![
+        ("Shaders", paths.cache_dir.join("shaders")),
+        ("Pipelines", paths.cache_dir.join("pipelines")),
+        ("User data", paths.data_dir.clone()),
+        ("Logs", logs),
+    ];
+    if let Ok(titles) = fs::read_dir(&paths.data_dir) {
+        groups.extend(
+            titles
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| ("Temporary files", entry.path().join("temp"))),
+        );
+    }
+    groups
+        .into_iter()
+        .filter_map(|(name, path)| {
+            let stats = cache_stats(&path).ok()?;
+            Some(StorageDetail {
+                name,
+                path,
+                bytes: stats.bytes,
+                free: stats.free,
+            })
+        })
+        .collect()
+}
+
+pub fn backup_saves(data: &Path, destination: &Path) -> Result<PathBuf> {
+    let _game = platform::game_lock()?;
+    let data = canonical_destination(data)?;
+    let destination = canonical_destination(destination)?;
+    ensure!(
+        data.is_dir() && destination.is_dir(),
+        "choose existing data and backup directories"
+    );
+    separate(&data, &destination)?;
+    let temp = tempfile::Builder::new()
+        .prefix("deviant-save-backup-")
+        .tempdir_in(destination)?;
+    let mut count = 0;
+    for title in fs::read_dir(&data)? {
+        let title = title?;
+        if !title.file_type()?.is_dir() || reparse(&fs::symlink_metadata(title.path())?) {
+            continue;
+        }
+        for kind in ["saves", "storage"] {
+            let source = title.path().join(kind);
+            if !source.is_dir() {
+                continue;
+            }
+            for entry in WalkDir::new(&source).follow_links(false) {
+                let entry = entry?;
+                let metadata = fs::symlink_metadata(entry.path())?;
+                ensure!(!reparse(&metadata), "save backup encountered a linked path");
+                let target = temp
+                    .path()
+                    .join(title.file_name())
+                    .join(kind)
+                    .join(entry.path().strip_prefix(&source)?);
+                if metadata.is_dir() {
+                    fs::create_dir_all(&target)?;
+                }
+                if metadata.is_file() {
+                    fs::copy(entry.path(), target)?;
+                    count += 1;
+                }
+            }
+        }
+    }
+    ensure!(
+        count > 0,
+        "no save files were found in the selected data directory"
+    );
+    Ok(temp.keep())
+}
+
 pub fn cache_stats(path: &Path) -> Result<CacheStats> {
     let dir = canonical_destination(path)?;
     ensure!(dir.is_dir(), "cache directory does not exist yet");
@@ -379,7 +669,26 @@ pub fn cache_stats(path: &Path) -> Result<CacheStats> {
     })
 }
 
-pub fn clear_shaders(layout: &Layout) -> Result<()> {
+pub fn operation_lock(cache: &Path) -> Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(cache.join(".deviant-operation.lock"))
+        .context("cache is in use by another launcher operation")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum CacheKind {
+    #[default]
+    Both,
+    Shaders,
+    Pipelines,
+}
+
+pub fn clear_cache(layout: &Layout, kind: CacheKind) -> Result<()> {
     let cache = &layout.paths.cache_dir;
     ensure!(
         cache.canonicalize()? == *cache && is_managed(cache),
@@ -388,9 +697,15 @@ pub fn clear_shaders(layout: &Layout) -> Result<()> {
     separate(cache, &layout.paths.data_dir.canonicalize()?)?;
     separate(cache, &layout.paths.game_dir.canonicalize()?)?;
     separate(cache, &layout.logs.canonicalize()?)?;
-    let directories = [cache.join("shaders"), cache.join("pipelines")];
+    let _operation_lock = operation_lock(cache)?;
+    let directories: &[&str] = match kind {
+        CacheKind::Both => &["shaders", "pipelines"],
+        CacheKind::Shaders => &["shaders"],
+        CacheKind::Pipelines => &["pipelines"],
+    };
     let mut existing = Vec::new();
-    for dir in directories {
+    for name in directories {
+        let dir = cache.join(name);
         match fs::symlink_metadata(&dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
@@ -419,6 +734,64 @@ pub fn clear_shaders(layout: &Layout) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_paths_cross_the_title_boundary_with_dos_semantics() {
+        assert_eq!(
+            runtime_path(Path::new(r"\\?\E:\Game folder\тест.exe")),
+            Path::new(r"E:\Game folder\тест.exe")
+        );
+        assert_eq!(
+            runtime_path(Path::new(r"\\?\UNC\server\share\title")),
+            Path::new(r"\\server\share\title")
+        );
+        assert_eq!(
+            runtime_path(Path::new(r"\\?\Volume{opaque}\path")),
+            Path::new(r"\\?\Volume{opaque}\path")
+        );
+    }
+
+    #[test]
+    fn applying_a_preset_keeps_every_storage_path() {
+        let mut settings = Settings {
+            paths: Paths {
+                game_dir: "game".into(),
+                cache_dir: "cache".into(),
+                data_dir: "data".into(),
+            },
+            logs: "logs".into(),
+            ..Settings::default()
+        };
+        let paths = settings.paths.clone();
+        Preset::Performance.apply(&mut settings);
+        assert_eq!(settings.paths, paths);
+        assert_eq!(settings.logs, Path::new("logs"));
+        assert_eq!(settings.overrides.get("VICTORY_SHADER_OPT").unwrap(), "127");
+        Preset::Compatibility.apply(&mut settings);
+        assert!(settings.overrides.is_empty());
+    }
+
+    #[test]
+    fn confirmed_gameplay_round_trips_as_a_separate_setting() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store {
+            root: temp.path().to_owned(),
+            _lock: tempfile::tempfile_in(temp.path()).unwrap(),
+        };
+        let confirmation = KnownGood {
+            settings: Settings {
+                console: Console::SeriesX,
+                ..Settings::default()
+            },
+            runtime_hash: "recorded binary".into(),
+        };
+        store.save(&Settings::default()).unwrap();
+        store.save_good(&confirmation).unwrap();
+        let loaded = store.good().unwrap().unwrap();
+        assert_eq!(loaded.runtime_hash, confirmation.runtime_hash);
+        assert!(loaded.settings.console == Console::SeriesX);
+        assert!(store.load().unwrap().unwrap().console == Console::SeriesS);
+    }
 
     #[test]
     fn refuses_case_insensitive_directory_overlap() {
@@ -456,9 +829,9 @@ mod tests {
             data_free: 0,
             managed_cache: false,
         };
-        assert!(clear_shaders(&layout).is_err());
+        assert!(clear_cache(&layout, CacheKind::Both).is_err());
         fs::write(cache.join(MANAGED), MARKER).unwrap();
-        clear_shaders(&layout).unwrap();
+        clear_cache(&layout, CacheKind::Both).unwrap();
         assert!(!cache.join("shaders").exists());
         assert!(cache.join("images").exists());
         assert_eq!(fs::read(data.join("save")).unwrap(), b"keep");

@@ -5,21 +5,28 @@ impl Launcher {
         let ru = self.settings.russian;
         let (en, rus) = field.label();
         ui.push_id(field as u8, |ui| {
-            ui.label(RichText::new(tr(ru, en, rus)).strong());
+            let inline = ui.available_width() >= 570.0;
+            if !inline {
+                ui.strong(tr(ru, en, rus));
+            }
             ui.horizontal(|ui| {
-                let path = field.value(&self.settings);
-                let label = if path.as_os_str().is_empty() {
-                    tr(ru, "Not selected", "Не выбрано").to_owned()
-                } else {
-                    path_text(path)
-                };
-                let response = ui.add_sized(
-                    [(ui.available_width() - 112.0).max(85.0), 24.0],
-                    Label::new(RichText::new(&label).monospace().color(MUTED))
-                        .halign(Align::Min)
-                        .truncate(),
-                );
-                response.on_hover_text(&label);
+                if inline {
+                    ui.add_sized(
+                        [139.0, 27.0],
+                        Label::new(tr(ru, en, rus)).halign(Align::Min).truncate(),
+                    );
+                }
+                let mut value = path_text(field.value(&self.settings));
+                let editor = TextEdit::singleline(&mut value)
+                    .hint_text(tr(
+                        ru,
+                        "Choose or enter a path",
+                        "Выберите или введите путь",
+                    ))
+                    .desired_width((ui.available_width() - 105.0).max(85.0));
+                if ui.add_enabled(idle, editor).changed() {
+                    self.changed_path(field, PathBuf::from(value));
+                }
                 if ui
                     .add_enabled(idle, Button::new(tr(ru, "Browse…", "Обзор…")))
                     .clicked()
@@ -30,192 +37,281 @@ impl Launcher {
         });
     }
 
+    pub(super) fn runtime_choice(&mut self, ui: &mut Ui, idle: bool) {
+        let ru = self.settings.russian;
+        let mut paths = self.candidates.clone();
+        for path in &self.settings.runtimes {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+        let mut selected = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(idle && !paths.is_empty(), |ui| {
+                ComboBox::from_id_salt("local-runtime")
+                    .selected_text(tr(
+                        ru,
+                        "Detected & saved builds",
+                        "Найденные и сохранённые сборки",
+                    ))
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for path in paths {
+                            let date = path
+                                .metadata()
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .map(platform::local_date)
+                                .unwrap_or_default();
+                            if ui
+                                .selectable_label(
+                                    path == self.settings.runtime,
+                                    format!("{} · {date}", path.display()),
+                                )
+                                .clicked()
+                            {
+                                selected = Some(path);
+                            }
+                        }
+                    });
+            });
+            if let Some(p) = &self.prepared {
+                ui.label(tr(ru, "Build details", "Сведения о сборке"))
+                    .on_hover_text(format!(
+                        "{}
+{}
+BLAKE3 {}",
+                        p.executable.display(),
+                        platform::local_date(p.modified()),
+                        p.build.hash
+                    ));
+            }
+        });
+        if let Some(path) = selected {
+            self.changed_path(Field::Runtime, path);
+        }
+    }
+
     pub(super) fn settings(&mut self, ui: &mut Ui, ctx: &Context, busy: bool) {
         let ru = self.settings.russian;
-        ui.heading(
-            RichText::new(if self.first_run {
-                tr(ru, "First-time setup", "Первоначальная настройка")
-            } else {
-                tr(ru, "Settings", "Настройки")
-            })
-            .strong(),
-        );
+        ui.heading(RichText::new(tr(ru, "Settings", "Настройки")).strong());
         caption(
             ui,
             tr(
                 ru,
-                "Choose your game package, runtime and separate storage locations.",
-                "Выберите папку игры, сборку runtime и раздельные каталоги данных.",
+                "Valid changes save automatically.",
+                "Корректные изменения сохраняются автоматически.",
             ),
         );
-        ui.add_space(9.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !busy,
-                    primary(tr(ru, "Validate and save", "Проверить и сохранить")),
-                )
-                .clicked()
-            {
-                self.validate(ctx);
-            }
-            if ui
-                .add_enabled(!busy, Button::new(tr(ru, "Auto Detect", "Автопоиск")))
-                .clicked()
-            {
-                self.detect(ctx);
-            }
-            if ui
-                .add_enabled(
-                    !busy && self.prepared.is_some(),
-                    Button::new(tr(ru, "Go to Overview", "Перейти в Обзор")),
-                )
-                .clicked()
-            {
-                self.page = Page::Overview;
-            }
-        });
-        if let Some(error) = &self.initial_error {
-            ui.colored_label(ERROR, error);
-        }
-        if let Some(error) = &self.error {
-            ui.colored_label(ERROR, error);
-        }
-        if let Some(p) = &self.prepared {
-            ui.colored_label(
-                GREEN,
-                format!(
-                    "{} · {} {} · {} {}",
-                    tr(ru, "Configuration validated", "Конфигурация проверена"),
-                    storage::size(p.layout.cache_free),
-                    tr(ru, "free for cache", "для кэша"),
-                    storage::size(p.layout.data_free),
-                    tr(ru, "free for data", "для данных")
-                ),
-            );
-            if let Some(newer) = &p.newer {
-                ui.colored_label(
-                    AMBER,
-                    format!(
-                        "{} {}",
-                        tr(ru, "Newer runtime found:", "Найдена сборка новее:"),
-                        path_text(newer)
-                    ),
-                );
-            }
-        }
         card(ui, |ui| {
-            self.path_row(ui, ctx, Field::Game, !busy);
-            caption(
-                ui,
-                tr(
-                    ru,
-                    "Select a compatible game package obtained legally from your own copy.",
-                    "Выберите совместимый пакет игры, легально полученный из своей копии.",
-                ),
-            );
-            ui.separator();
-            self.path_row(ui, ctx, Field::Runtime, !busy);
-            if !self.candidates.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(tr(ru, "Launch preset", "Пресет запуска"));
+                let mut selected = None;
                 ui.add_enabled_ui(!busy, |ui| {
-                    let mut selected = None;
-                    ComboBox::from_id_salt("local-runtime")
-                        .selected_text(tr(ru, "Detected builds", "Найденные сборки"))
-                        .width(220.0)
+                    ComboBox::from_id_salt("preset")
+                        .selected_text(self.settings.preset.label())
                         .show_ui(ui, |ui| {
-                            for candidate in &self.candidates {
+                            for preset in Preset::ALL {
                                 if ui
-                                    .selectable_label(
-                                        &self.settings.runtime == candidate,
-                                        path_text(candidate),
+                                    .add_enabled(
+                                        self.preset_allowed(preset),
+                                        Button::selectable(
+                                            preset == self.settings.preset,
+                                            preset.label(),
+                                        ),
                                     )
                                     .clicked()
                                 {
-                                    selected = Some(candidate.clone());
+                                    selected = Some(preset);
                                 }
                             }
                         });
-                    if let Some(path) = selected {
-                        self.settings.runtime = path;
-                        self.invalidate();
-                        self.persist_preferences();
-                    }
                 });
-            }
-        });
-        card(ui, |ui| {
-            self.path_row(ui, ctx, Field::Cache, !busy && !self.scanning);
-            self.path_row(ui, ctx, Field::Data, !busy);
-            self.path_row(ui, ctx, Field::Logs, !busy);
-            caption(
-                ui,
-                tr(
-                    ru,
-                    "An empty log path uses launcher-logs inside the data directory.",
-                    "Если путь не выбран, логи пишутся в launcher-logs внутри каталога данных.",
-                ),
-            );
-            if !self.settings.logs.as_os_str().is_empty()
-                && ui
+                if let Some(preset) = selected {
+                    self.apply_preset(preset);
+                }
+                if ui
                     .add_enabled(
                         !busy,
-                        Button::new(tr(
-                            ru,
-                            "Use default log directory",
-                            "Каталог логов по умолчанию",
-                        )),
+                        Button::new(tr(ru, "Reset to Recommended", "Сбросить к Recommended")),
                     )
                     .clicked()
-            {
-                self.settings.logs.clear();
-                self.invalidate();
-                self.persist_preferences();
-            }
+                {
+                    self.apply_preset(Preset::Recommended);
+                }
+            });
+            caption(
+                ui,
+                match self.settings.preset {
+                    Preset::Recommended => tr(
+                        ru,
+                        "Series S with automatic hardware paths.",
+                        "Series S с автоматическим выбором графического пути.",
+                    ),
+                    Preset::Compatibility => tr(
+                        ru,
+                        "Series S and clean runtime defaults. Gameplay compatibility depends on the system.",
+                        "Series S и штатные параметры runtime. Игровая совместимость зависит от системы.",
+                    ),
+                    Preset::Performance => tr(
+                        ru,
+                        "Verified Pascal shader settings: WIDE loads and NVIDIA float mask.",
+                        "Проверенные настройки Pascal: WIDE Loads и маска float для NVIDIA.",
+                    ),
+                    Preset::NativeHardware => tr(
+                        ru,
+                        "Hardware mesh shaders and barycentrics when the runtime selects them.",
+                        "Аппаратные mesh shaders и барицентрики при выборе runtime.",
+                    ),
+                    Preset::Custom => tr(
+                        ru,
+                        "Your console profile and manual overrides.",
+                        "Ваш профиль консоли и ручные параметры.",
+                    ),
+                },
+            );
         });
-        ui.add_enabled_ui(!busy, |ui| {
-            card(ui, |ui| {
-                self.profile(ui);
-                ui.separator();
-                let previous = (self.settings.russian, self.settings.behavior);
-                Grid::new("preferences")
-                    .num_columns(2)
-                    .spacing([16., 8.])
-                    .show(ui, |ui| {
-                        ui.label(tr(ru, "Language", "Язык"));
-                        ComboBox::from_id_salt("language")
-                            .selected_text(if ru { "Русский" } else { "English" })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.settings.russian, false, "English");
-                                ui.selectable_value(&mut self.settings.russian, true, "Русский");
-                            });
-                        ui.end_row();
-                        ui.label(tr(ru, "While the game runs", "Во время игры"));
-                        let behavior = |value| {
-                            if value == Behavior::Minimize {
-                                tr(ru, "Minimize until exit", "Свернуть до выхода")
-                            } else {
-                                tr(ru, "Keep launcher open", "Оставить окно открытым")
-                            }
+        CollapsingHeader::new(tr(ru, "Graphics & console", "Графика и консоль"))
+            .show(ui, |ui| self.graphics(ui, busy));
+        card(ui, |ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                let previous = (
+                    self.settings.russian,
+                    self.settings.behavior,
+                    self.settings.advanced,
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr(ru, "Language", "Язык"));
+                    ComboBox::from_id_salt("language")
+                        .selected_text(if ru { "Русский" } else { "English" })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.settings.russian, false, "English");
+                            ui.selectable_value(&mut self.settings.russian, true, "Русский");
+                        });
+                    ui.checkbox(&mut self.settings.advanced, "Advanced Mode");
+                    let mut minimize = self.settings.behavior == Behavior::Minimize;
+                    if ui
+                        .checkbox(
+                            &mut minimize,
+                            tr(ru, "Minimize during gameplay", "Сворачивать во время игры"),
+                        )
+                        .changed()
+                    {
+                        self.settings.behavior = if minimize {
+                            Behavior::Minimize
+                        } else {
+                            Behavior::KeepOpen
                         };
-                        ComboBox::from_id_salt("run-behavior")
-                            .selected_text(behavior(self.settings.behavior))
-                            .show_ui(ui, |ui| {
-                                for value in [Behavior::Minimize, Behavior::KeepOpen] {
-                                    ui.selectable_value(
-                                        &mut self.settings.behavior,
-                                        value,
-                                        behavior(value),
-                                    );
-                                }
-                            });
-                        ui.end_row();
-                    });
-                if previous != (self.settings.russian, self.settings.behavior) {
+                    }
+                });
+                if previous
+                    != (
+                        self.settings.russian,
+                        self.settings.behavior,
+                        self.settings.advanced,
+                    )
+                {
                     self.persist_preferences();
                 }
-            })
+            });
         });
+        if self.settings.advanced {
+            self.advanced(ui, busy);
+        }
         self.releases(ui, ctx);
+        if ui
+            .add_enabled(
+                !busy,
+                Button::new(tr(
+                    ru,
+                    "Import victory.toml…",
+                    "Импортировать victory.toml…",
+                )),
+            )
+            .clicked()
+        {
+            self.import_config(ctx);
+        }
+    }
+
+    pub(super) fn restore_dialog(&mut self, ctx: &Context, busy: bool) {
+        let ru = self.settings.russian;
+        let mut open = true;
+        Window::new(tr(
+            ru,
+            "Restore gameplay configuration",
+            "Восстановление игровой конфигурации",
+        ))
+        .open(&mut open)
+        .collapsible(false)
+        .default_width(420.0)
+        .show(ctx, |ui| {
+            let Some(good) = self.good.clone() else {
+                return;
+            };
+            caption(ui, format!("BLAKE3 {}", good.runtime_hash));
+            if let Some(p) = &self.prepared
+                && p.build.hash != good.runtime_hash
+            {
+                ui.colored_label(
+                    AMBER,
+                    tr(
+                        ru,
+                        "The runtime binary differs from the confirmed build.",
+                        "Бинарник отличается от проверенной сборки.",
+                    ),
+                );
+            }
+            for field in [
+                Field::Game,
+                Field::Runtime,
+                Field::Cache,
+                Field::Data,
+                Field::Logs,
+            ] {
+                if field.value(&self.settings) != field.value(&good.settings) {
+                    let (en, rus) = field.label();
+                    key_value(ui, tr(ru, en, rus), path_text(field.value(&good.settings)));
+                }
+            }
+            if self.settings.console != good.settings.console {
+                ui.label(good.settings.console.label());
+            }
+            if self.settings.preset != good.settings.preset {
+                ui.label(good.settings.preset.label());
+            }
+            let keys = self
+                .settings
+                .overrides
+                .keys()
+                .chain(good.settings.overrides.keys())
+                .collect::<std::collections::BTreeSet<_>>();
+            for key in keys {
+                let before = self.settings.overrides.get(key);
+                let after = good.settings.overrides.get(key);
+                if before != after {
+                    key_value(
+                        ui,
+                        key,
+                        format!(
+                            "{} → {}",
+                            before.map_or("Auto", String::as_str),
+                            after.map_or("Auto", String::as_str)
+                        ),
+                    );
+                }
+            }
+            if ui
+                .add_enabled(!busy, primary(tr(ru, "Restore", "Восстановить")))
+                .clicked()
+            {
+                self.undo = Some(self.settings.clone());
+                self.settings = good.settings;
+                self.invalidate();
+                self.confirm_restore = false;
+            }
+        });
+        self.confirm_restore &= open;
     }
 
     fn releases(&mut self, ui: &mut Ui, ctx: &Context) {
@@ -272,111 +368,103 @@ impl Launcher {
         });
     }
 
-    pub(super) fn advanced(&mut self, ui: &mut Ui, busy: bool) {
+    fn advanced(&mut self, ui: &mut Ui, busy: bool) {
         let ru = self.settings.russian;
-        ui.heading(RichText::new(tr(ru, "Advanced", "Расширенные настройки")).strong());
-        caption(
-            ui,
-            tr(
-                ru,
-                "Overrides are passed only to the selected runtime process. Automatic entries use runtime defaults.",
-                "Переопределения передаются только выбранному процессу runtime. В режиме «Авто» действуют его значения по умолчанию.",
-            ),
-        );
-        ui.add_space(8.0);
-        let mut changed = false;
-        if ui
-            .add_enabled(
-                !busy && !self.settings.overrides.is_empty(),
-                Button::new(tr(
-                    ru,
-                    "Reset all overrides",
-                    "Сбросить все переопределения",
-                )),
-            )
-            .clicked()
-        {
-            self.settings.overrides.clear();
-            changed = true;
-        }
+        ui.add_space(6.0);
+        ui.strong(tr(ru, "Runtime overrides", "Переопределения runtime"));
+        ui.add(TextEdit::singleline(&mut self.advanced_query).hint_text(tr(
+            ru,
+            "Filter parameters",
+            "Поиск параметров",
+        )));
         let diagnostics = self
             .known_diagnostics
             .as_ref()
             .is_some_and(|(path, supported)| *supported && *path == self.settings.runtime);
-        for spec in runtime::OPTIONS {
-            card(ui, |ui| {
+        let query = self.advanced_query.to_lowercase();
+        let mut changed = false;
+        for spec in runtime::OPTIONS
+            .iter()
+            .filter(|s| s.name != runtime::WINDOW_LIMIT)
+        {
+            let description = if ru { spec.ru } else { spec.en };
+            if !query.is_empty()
+                && !spec.name.to_lowercase().contains(&query)
+                && !description.to_lowercase().contains(&query)
+            {
+                continue;
+            }
+            ui.separator();
+            ui.push_id(spec.name, |ui| {
+                let old = self
+                    .settings
+                    .overrides
+                    .get(spec.name)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut current = old.clone();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(spec.name).monospace().strong());
-                    if spec.experimental {
-                        ui.colored_label(
-                            AMBER,
-                            tr(
-                                ru,
-                                "Experimental override",
-                                "Экспериментальное переопределение",
-                            ),
-                        );
-                    }
-                    if spec.diagnostics {
-                        caption(ui, tr(ru, "Diagnostics build", "Диагностическая сборка"));
-                    }
-                });
-                caption(ui, if ru { spec.ru } else { spec.en });
-                ui.horizontal_wrapped(|ui| {
-                    let old = self
-                        .settings
-                        .overrides
-                        .get(spec.name)
-                        .cloned()
-                        .unwrap_or_default();
-                    let mut current = old.clone();
-                    ui.add_enabled_ui(
-                        !busy && (!spec.diagnostics || diagnostics || !old.is_empty()),
-                        |ui| {
-                            ComboBox::from_id_salt(spec.name)
-                                .selected_text(if current.is_empty() {
-                                    tr(ru, "Automatic", "Авто")
-                                } else {
-                                    &current
-                                })
-                                .width(110.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut current,
-                                        String::new(),
-                                        tr(ru, "Automatic", "Авто"),
-                                    );
-                                    if !spec.diagnostics || diagnostics {
-                                        for &value in spec.values {
-                                            ui.selectable_value(&mut current, value.into(), value);
-                                        }
-                                    }
-                                });
-                        },
-                    );
+                    ui.label(RichText::new(spec.name).monospace().strong())
+                        .on_hover_text(description);
                     caption(
                         ui,
                         format!(
-                            "{} {}   ·   {} {}",
-                            tr(ru, "Default", "По умолчанию"),
-                            spec.default,
-                            tr(ru, "Overrides", "Значения"),
-                            spec.values.join(" / ")
+                            "{} · {}",
+                            if old.is_empty() { "runtime" } else { "custom" },
+                            spec.default
                         ),
                     );
-                    if current != old {
-                        if current.is_empty() {
-                            self.settings.overrides.remove(spec.name);
-                        } else {
-                            self.settings.overrides.insert(spec.name.into(), current);
-                        }
-                        changed = true;
+                    if spec.experimental {
+                        ui.colored_label(AMBER, tr(ru, "Experimental", "Эксперимент"));
                     }
+                    ui.add_enabled_ui(
+                        !busy && (!spec.diagnostics || diagnostics || !old.is_empty()),
+                        |ui| {
+                            if spec.values.is_empty() {
+                                ui.add_enabled(
+                                    diagnostics,
+                                    TextEdit::singleline(&mut current)
+                                        .hint_text("2:Enter")
+                                        .desired_width(185.0),
+                                );
+                            } else {
+                                ComboBox::from_id_salt("value")
+                                    .selected_text(if old.is_empty() { "Auto" } else { &old })
+                                    .width(65.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut current, String::new(), "Auto");
+                                        if !spec.diagnostics || diagnostics {
+                                            for &value in spec.values {
+                                                ui.selectable_value(
+                                                    &mut current,
+                                                    value.into(),
+                                                    value,
+                                                );
+                                            }
+                                        }
+                                    });
+                            }
+                            if !old.is_empty()
+                                && ui.small_button(tr(ru, "Reset", "Сброс")).clicked()
+                            {
+                                current.clear();
+                            }
+                        },
+                    );
                 });
+                caption(ui, description);
+                if current != old {
+                    if current.is_empty() {
+                        self.settings.overrides.remove(spec.name);
+                    } else {
+                        self.settings.overrides.insert(spec.name.into(), current);
+                    }
+                    changed = true;
+                }
             });
         }
         if changed {
-            self.invalidate();
+            self.settings.preset = Preset::Custom;
             self.persist_preferences();
         }
     }
@@ -384,15 +472,22 @@ impl Launcher {
     pub(super) fn diagnostics(&mut self, ui: &mut Ui, ctx: &Context) {
         let ru = self.settings.russian;
         ui.heading(RichText::new(tr(ru, "Diagnostics", "Диагностика")).strong());
-        caption(
-            ui,
-            tr(
-                ru,
-                "Process output, launch settings and shareable evidence",
-                "Вывод процесса, параметры запуска и публичный отчёт",
-            ),
-        );
-        ui.add_space(9.0);
+        if let Some(error) = &self.error {
+            ui.colored_label(ERROR, error);
+            caption(
+                ui,
+                tr(
+                    ru,
+                    "The actual cause is shown only when the runtime identifies it.",
+                    "Причина указывается, когда её установил runtime.",
+                ),
+            );
+        }
+        let config = self
+            .used
+            .as_ref()
+            .map(|(_, p)| p.clone())
+            .or_else(|| self.prepared.clone());
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(tr(
@@ -403,10 +498,16 @@ impl Launcher {
                 .clicked()
             {
                 ctx.copy_text(self.public_report());
-                self.record(
-                    tr(ru, "Public report copied.", "Публичный отчёт скопирован."),
-                    false,
-                );
+            }
+            if ui
+                .add_enabled(
+                    config.is_some(),
+                    Button::new(tr(ru, "Copy launch command", "Скопировать команду запуска")),
+                )
+                .clicked()
+                && let Some(p) = &config
+            {
+                ctx.copy_text(p.powershell());
             }
             if ui
                 .add_enabled(
@@ -429,145 +530,154 @@ impl Launcher {
                     })())
                 });
             }
-            let prepared = self
-                .used
-                .as_ref()
-                .map(|(_, p)| p)
-                .or(self.prepared.as_ref());
             if ui
                 .add_enabled(
-                    prepared.is_some(),
-                    Button::new(tr(ru, "Open log folder", "Открыть папку логов")),
+                    config.is_some(),
+                    Button::new(tr(ru, "Open logs", "Открыть логи")),
                 )
                 .clicked()
-                && let Some(p) = prepared
+                && let Some(p) = &config
                 && let Err(error) = platform::open_folder(&p.layout.logs)
             {
                 self.fail("log-folder", error);
             }
         });
-        if let Some(error) = &self.error {
-            ui.colored_label(ERROR, error);
-        }
-        card(ui, |ui| {
-            ui.strong(tr(ru, "Process output", "Вывод процесса"));
-            if let Some(exit) = &self.last_exit {
-                ui.label(format!(
-                    "{} · {:.1} s",
-                    exit.status,
-                    exit.elapsed.as_secs_f32()
-                ));
-                if exit.log_capped {
-                    ui.colored_label(
-                        AMBER,
-                        tr(
-                            ru,
-                            "The local log reached the 16 MiB limit.",
-                            "Локальный лог достиг лимита 16 МиБ.",
-                        ),
-                    );
-                }
-                if exit.log_failed {
-                    ui.colored_label(
-                        ERROR,
-                        tr(
-                            ru,
-                            "Writing the local log failed.",
-                            "Ошибка записи локального лога.",
-                        ),
-                    );
-                }
-            }
-            {
-                let live = self.live.lock().unwrap();
-                if let Some(code) = live.title_exit {
-                    ui.label(format!(
-                        "{} {code}",
-                        tr(ru, "Title exit code:", "Код завершения игры:")
-                    ));
-                }
-                if let Some(code) = live.exception {
-                    ui.colored_label(
-                        ERROR,
-                        format!(
-                            "{} 0x{code:08X}",
-                            tr(ru, "Unhandled exception", "Необработанное исключение")
-                        ),
-                    );
-                }
-                if live.revision != self.log_revision {
-                    self.log_view = live
-                        .lines
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    self.log_revision = live.revision;
-                }
-            }
-            if self.log_view.is_empty() {
-                caption(
-                    ui,
-                    tr(ru, "No runtime output yet.", "Пока нет вывода runtime."),
-                );
-            } else {
-                ScrollArea::vertical()
-                    .id_salt("live")
-                    .max_height(225.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.add(
-                            TextEdit::multiline(&mut self.log_view.as_str())
-                                .font(TextStyle::Monospace)
-                                .desired_width(f32::INFINITY),
-                        );
-                    });
-            }
-            if matches!(self.work, Some(Work::Run(_))) {
-                ctx.request_repaint_after(Duration::from_millis(250));
-            }
-        });
-        card(ui, |ui| {
-            ui.strong(tr(
-                ru,
-                "Effective launch configuration · local only",
-                "Фактическая конфигурация запуска · локально",
+        if let Some(exit) = &self.last_exit {
+            ui.label(format!(
+                "{} · {:.1} s",
+                exit.status,
+                exit.elapsed.as_secs_f32()
             ));
-            if let Some((job, config)) = &self.used {
+            if exit.log_failed {
+                ui.colored_label(
+                    ERROR,
+                    tr(
+                        ru,
+                        "Writing the local log failed.",
+                        "Ошибка записи локального лога.",
+                    ),
+                );
+            }
+        }
+        let (lines, exception, title_exit, renderer_ready) = {
+            let live = self.live.lock().unwrap();
+            let query = self.log_query.to_lowercase();
+            let lines = live
+                .lines
+                .iter()
+                .filter(|line| self.log_filter == 0 || severity(line) == self.log_filter)
+                .filter(|line| query.is_empty() || line.to_lowercase().contains(&query))
+                .cloned()
+                .collect::<Vec<_>>();
+            (lines, live.exception, live.title_exit, live.renderer_ready)
+        };
+        if let Some(code) = exception {
+            ui.colored_label(
+                ERROR,
+                format!(
+                    "{} 0x{code:08X}",
+                    tr(ru, "Unhandled exception", "Необработанное исключение")
+                ),
+            );
+        }
+        if let Some(code) = title_exit {
+            caption(
+                ui,
+                format!(
+                    "{} {code}",
+                    tr(ru, "Title exit code", "Код завершения игры")
+                ),
+            );
+        }
+        if renderer_ready
+            && self
+                .used
+                .as_ref()
+                .is_some_and(|(job, _)| *job == Job::Launch)
+            && ui
+                .button(tr(
+                    ru,
+                    "Confirm I reached gameplay",
+                    "Подтвердить выход в геймплей",
+                ))
+                .clicked()
+        {
+            self.confirm_gameplay();
+        }
+        if self.good.is_some()
+            && ui
+                .link(tr(
+                    ru,
+                    "Compare with confirmed gameplay configuration",
+                    "Сравнить с рабочей конфигурацией",
+                ))
+                .clicked()
+        {
+            self.confirm_restore = true;
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.add(TextEdit::singleline(&mut self.log_query).hint_text(tr(
+                ru,
+                "Search recent lines",
+                "Поиск по последним строкам",
+            )));
+            for (index, label) in [tr(ru, "All", "Все"), "INFO", "WARN", "ERROR"]
+                .into_iter()
+                .enumerate()
+            {
+                ui.selectable_value(&mut self.log_filter, index as u8, label);
+            }
+            ui.checkbox(&mut self.follow_log, tr(ru, "Follow", "Автопрокрутка"));
+        });
+        ScrollArea::vertical()
+            .id_salt("live")
+            .max_height(280.0)
+            .stick_to_bottom(self.follow_log)
+            .show_rows(ui, 18.0, lines.len(), |ui, rows| {
+                for line in &lines[rows] {
+                    let color = match severity(line) {
+                        2 => AMBER,
+                        3 => ERROR,
+                        _ => TEXT,
+                    };
+                    ui.add(Label::new(RichText::new(line).monospace().color(color)).truncate())
+                        .on_hover_text(line);
+                }
+            });
+        if lines.is_empty() {
+            caption(
+                ui,
+                tr(ru, "No matching lines.", "Подходящих строк пока нет."),
+            );
+        }
+        if matches!(self.work, Some(Work::Run(_))) {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if let Some(p) = config {
+            CollapsingHeader::new(tr(
+                ru,
+                "Effective configuration · local only",
+                "Применённая конфигурация · локально",
+            ))
+            .show(ui, |ui| {
+                key_value(ui, "Runtime", path_text(&p.executable));
+                key_value(ui, "BLAKE3", p.build.hash.as_str());
+                key_value(
+                    ui,
+                    tr(ru, "Working directory", "Рабочая папка"),
+                    path_text(&p.cwd()),
+                );
                 caption(
                     ui,
                     format!(
-                        "{} · {} bytes",
-                        config.title_build.as_deref().unwrap_or(tr(
-                            ru,
-                            "Unknown title build",
-                            "Неизвестная версия игры"
-                        )),
-                        config.title_bytes
+                        "{} · {} B",
+                        p.title_build.as_deref().unwrap_or("—"),
+                        p.title_bytes
                     ),
                 );
-
-                ui.label(
-                    RichText::new(format!("{:?} {:?}", config.executable, config.args(*job)))
-                        .monospace(),
-                );
-                ui.label(RichText::new(config.env_display()).monospace());
-            } else {
-                caption(
-                    ui,
-                    tr(
-                        ru,
-                        "This section is populated after a process starts.",
-                        "Данные появятся после запуска процесса.",
-                    ),
-                );
-            }
-        });
-        if let Some(Ok(hw)) = &self.gpu {
-            caption(ui, runtime::hardware_summary(hw));
-        }
-        if let Some(cpu) = &self.cpu {
-            caption(ui, cpu);
+                ui.label(RichText::new(p.env_display()).monospace());
+            });
         }
     }
 
@@ -616,6 +726,7 @@ impl Launcher {
             {
                 let _ = writeln!(text, "{key}={value}");
             }
+            let _ = writeln!(text, "Runtime BLAKE3: {}", config.build.hash);
             let live = self.live.lock().unwrap();
             let _ = writeln!(
                 text,
@@ -643,7 +754,6 @@ impl Launcher {
     pub(super) fn about(&self, ui: &mut Ui) {
         let ru = self.settings.russian;
         card(ui, |ui| {
-            logo(ui, &self.logo, 230.0);
             ui.heading("Xbox Series Compatibility Layer");
             caption(
                 ui,
@@ -675,5 +785,18 @@ impl Launcher {
                 );
             });
         });
+    }
+}
+
+fn severity(line: &str) -> u8 {
+    if line.contains(" ERROR ")
+        || line.starts_with("[stderr] Error:")
+        || line.contains("VIctory: unhandled exception")
+    {
+        3
+    } else if line.contains(" WARN ") {
+        2
+    } else {
+        1
     }
 }

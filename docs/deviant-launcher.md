@@ -3,13 +3,13 @@
 ## Use on Windows
 
 Open `target/release/deviant-launcher.exe` from the workspace or place
-the launcher next to a compatible `victory.exe`. Auto Detect checks
-the executable directory and local Cargo profiles, then selects the most
-recently modified candidate. A manually selected executable stays selected
-and validation warns when it finds a newer candidate. Validation checks the
-CLI contract, directory policy, space and write access, then uses the
-runtime to inspect and bind the package with the selected console profile.
-Binding fills the prepared-image cache without starting the title.
+the launcher next to a compatible `victory.exe`. Choose the game package
+on Home, then use **Auto Configure (Recommended)** to configure Series S
+and suggest storage. The current runtime remains selected when a newer
+build becomes available. The runtime list includes saved executables and
+local Cargo profiles, and a rebuild at the same path triggers revalidation.
+The launcher checks the CLI and storage, then inspects and binds a new
+package/runtime pair without starting the title.
 
 Settings are stored atomically under `%LOCALAPPDATA%/deVIant Launcher`.
 Set `DEVIANT_LAUNCHER_HOME` to an external absolute path to isolate a
@@ -20,20 +20,16 @@ The child process starts with inherited `VICTORY_*` experiments filtered
 out. Hardware D3D12 is explicit (`VICTORY_D3D12_WARP=0`).
 
 Use an empty cache folder to enable clearing the `shaders` and `pipelines`
-subdirectories. Existing cache folders can be used or warmed as-is. The
-launcher requires game files, cache and persistent data to use separate
-locations. An optional log directory can be on a different disk. Each job
-keeps its local output up to 16 MiB. The public report includes the title
-identity, profile, runtime switches and process outcome from structured
-fields. Local paths and raw output stay in the local diagnostics view.
+subdirectories. Existing caches can be used or warmed as-is. Game files,
+cache and persistent data must use separate locations. Storage can back
+up saves and record a precompile pass for the active build and adapter.
+The launcher writes full local output as disk space allows and keeps a
+bounded tail in memory. Public reports use structured build, hardware and
+exit fields. The local PowerShell 7 reproduction includes paths, arguments,
+environment and working directory.
 
-## Implementation plan
-
-1. Add a Windows eframe/Glow application to the existing Cargo workspace. Use the existing banner as the embedded source for the wordmark.
-2. Share D3D12 capability queries with the runtime. Probe the default hardware adapter asynchronously and let the runtime choose its native and fallback paths.
-3. Persist launcher settings atomically. Use a generated runtime configuration, a clean child environment and an explicit Series S or Series X argument.
-4. Use the runtime CLI for validation, game execution, shader precompilation and pipeline warming. Stream local logs and build public reports from an allowlist.
-5. Verify the locked builds, asset policy, native UI and a Series S hardware launch before recording results.
+See [the launcher rework notes](launcher-rework.md) for the runtime
+boundary, the settings model and the available cache jobs.
 
 ## Experimental pre-release
 

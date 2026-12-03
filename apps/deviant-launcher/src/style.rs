@@ -5,7 +5,7 @@ pub const SIDEBAR: Color32 = Color32::from_rgb(24, 25, 30);
 pub const SURFACE: Color32 = Color32::from_rgb(29, 30, 36);
 pub const BORDER: Color32 = Color32::from_rgb(49, 51, 60);
 pub const TEXT: Color32 = Color32::from_rgb(234, 235, 239);
-pub const MUTED: Color32 = Color32::from_rgb(159, 163, 176);
+pub const MUTED: Color32 = Color32::from_rgb(179, 183, 197);
 pub const PINK: Color32 = Color32::from_rgb(247, 0, 113);
 pub const GREEN: Color32 = Color32::from_rgb(126, 213, 170);
 pub const AMBER: Color32 = Color32::from_rgb(245, 188, 118);
@@ -177,13 +177,10 @@ pub fn key_value(ui: &mut Ui, key: &str, value: impl Into<WidgetText>) {
 #[derive(Clone, Copy)]
 pub enum Icon {
     Home,
-    Graphics,
     Chip,
     Cache,
     Log,
-    Advanced,
     Settings,
-    About,
 }
 
 pub fn nav(ui: &mut Ui, text: &str, icon: Icon, active: bool) -> Response {
@@ -240,10 +237,6 @@ pub fn nav(ui: &mut Ui, text: &str, icon: Icon, active: bool) -> Response {
             (2., 15.),
             (2., 7.),
         ]),
-        Icon::Graphics => {
-            path(&[(1., 2.), (15., 2.), (15., 11.), (1., 11.), (1., 2.)]);
-            path(&[(8., 11.), (8., 15.), (5., 15.), (11., 15.)]);
-        }
         Icon::Chip => {
             path(&[(4., 4.), (12., 4.), (12., 12.), (4., 12.), (4., 4.)]);
             for offset in [5., 8., 11.] {
@@ -278,14 +271,6 @@ pub fn nav(ui: &mut Ui, text: &str, icon: Icon, active: bool) -> Response {
             path(&[(6., 7.), (11., 7.)]);
             path(&[(6., 11.), (11., 11.)]);
         }
-        Icon::Advanced => {
-            path(&[(1., 4.), (5., 4.)]);
-            path(&[(8., 4.), (15., 4.)]);
-            path(&[(6.5, 2.), (6.5, 6.)]);
-            path(&[(1., 12.), (10., 12.)]);
-            path(&[(13., 12.), (15., 12.)]);
-            path(&[(11.5, 10.), (11.5, 14.)]);
-        }
         Icon::Settings => {
             path(&[
                 (6., 1.),
@@ -305,11 +290,6 @@ pub fn nav(ui: &mut Ui, text: &str, icon: Icon, active: bool) -> Response {
                 (6., 1.),
             ]);
             p.circle_stroke(pt(8., 8.), 2.4, stroke);
-        }
-        Icon::About => {
-            p.circle_stroke(pt(8., 8.), 7., stroke);
-            p.circle_filled(pt(8., 5.), 0.7, color);
-            path(&[(8., 7.), (8., 12.)]);
         }
     }
     p.text(

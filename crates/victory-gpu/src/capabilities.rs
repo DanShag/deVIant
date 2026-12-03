@@ -1,6 +1,8 @@
 //! The default hardware adapter and the feature queries used by the runtime.
 
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2,
+};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, Result};
@@ -18,6 +20,9 @@ pub struct Hardware {
     pub barycentrics: Option<bool>,
     pub native_mesh: bool,
     pub rdna: bool,
+    pub feature_level: &'static str,
+    pub uma: Option<bool>,
+    pub ray_tracing: Option<bool>,
 }
 
 impl Hardware {
@@ -51,6 +56,51 @@ impl Hardware {
             .rev()
             .find_map(|request| model(&device, D3D_SHADER_MODEL(request)))
             .map(|m| ((m.0 >> 4) as u8, (m.0 & 15) as u8));
+        let requested = [
+            D3D_FEATURE_LEVEL_12_2,
+            D3D_FEATURE_LEVEL_12_1,
+            D3D_FEATURE_LEVEL_12_0,
+        ];
+        let mut levels = D3D12_FEATURE_DATA_FEATURE_LEVELS {
+            NumFeatureLevels: requested.len() as u32,
+            pFeatureLevelsRequested: requested.as_ptr(),
+            MaxSupportedFeatureLevel: D3D_FEATURE_LEVEL_12_0,
+        };
+        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        let mut rt = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: the three structures and the requested feature levels are live for each query.
+        let (feature_level, uma, ray_tracing) = unsafe {
+            let level = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_FEATURE_LEVELS,
+                    (&raw mut levels).cast(),
+                    size_of_val(&levels) as u32,
+                )
+                .ok()
+                .map(|()| levels.MaxSupportedFeatureLevel);
+            let uma = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_ARCHITECTURE1,
+                    (&raw mut arch).cast(),
+                    size_of_val(&arch) as u32,
+                )
+                .ok()
+                .map(|()| arch.UMA.as_bool());
+            let rt = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS5,
+                    (&raw mut rt).cast(),
+                    size_of_val(&rt) as u32,
+                )
+                .ok()
+                .map(|()| rt.RaytracingTier != D3D12_RAYTRACING_TIER_NOT_SUPPORTED);
+            let level = match level {
+                Some(D3D_FEATURE_LEVEL_12_2) => "12.2",
+                Some(D3D_FEATURE_LEVEL_12_1) => "12.1",
+                _ => "12.0",
+            };
+            (level, uma, rt)
+        };
         Ok(Self {
             name: String::from_utf16_lossy(
                 desc.Description
@@ -68,6 +118,9 @@ impl Hardware {
             barycentrics: barycentrics(&device),
             native_mesh: native_mesh(&device),
             rdna: is_rdna(Some(desc.VendorId), waves),
+            feature_level,
+            uma,
+            ray_tracing,
         })
     }
 

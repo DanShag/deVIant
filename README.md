@@ -122,12 +122,12 @@ cargo build --locked --release -p victory -p deviant-launcher
 .\target\release\deviant-launcher.exe
 ```
 
-On first launch, choose the package and separate directories for the
-shader cache and persistent user data, then validate the configuration.
-Series S is the initial profile. The launcher shows adapter capabilities,
-streams runtime output, and prepares shader and pipeline caches using the
-same CLI as a direct run. Public diagnostics use selected system and
-runtime fields. Raw output and paths stay in local logs.
+On Home, choose the game package, use **Auto Configure (Recommended)**,
+and launch when the status reads **Ready to launch**. Series S is the
+recommended starting profile. Changes are checked and saved automatically.
+Storage contains shader precompilation, pipeline warming and save backup.
+System shows the default adapter's capabilities. Diagnostics streams local
+output and can copy a public report or a PowerShell 7 reproduction command.
 
 See [the launcher guide](docs/deviant-launcher.md) for storage, validation,
 and experimental pre-release packaging.
