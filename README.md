@@ -112,25 +112,26 @@ Selected runs reported no `nvlddmkm` events, but that is not proof of crash-free
 
 ### deVIant Launcher
 
-The native Windows launcher configures a compatible game package, selects
-Series S or Series X, and starts the runtime with hardware Direct3D 12.
-It can use a `victory.exe` next to the launcher or detect local Cargo
-builds, including `target/diag` and `target/release`.
+The native Rust/egui launcher uses **Play**, **Game Setup**, **Shaders**
+and **Settings**. Play shows the active profile and offers a split Launch
+button with preparation, diagnostic logging and a local PowerShell command.
+Game Setup owns the package, runtime, Series S/X and named launch profiles.
 
 ```powershell
 cargo build --locked --release -p victory -p deviant-launcher
 .\target\release\deviant-launcher.exe
 ```
 
-On Home, choose the game package, use **Auto Configure (Recommended)**,
-and launch when the status reads **Ready to launch**. Series S is the
-recommended starting profile. Changes are checked and saved automatically.
-Storage contains shader precompilation, pipeline warming and save backup.
-System shows the default adapter's capabilities. Diagnostics streams local
-output and can copy a public report or a PowerShell 7 reproduction command.
+Start with Recommended (Auto). Local Release and Diag builds are preferred;
+Developer Mode exposes Debug and runtime overrides. Settings stores shared
+paths and backs up saves. The Shader Center translates discoverable programs
+and can warm pipelines recorded by previous gameplay. It reports shader
+refusals and pipeline results separately.
 
-See [the launcher guide](docs/deviant-launcher.md) for storage, validation,
-and experimental pre-release packaging.
+See [the launcher guide](docs/deviant-launcher.md) for runtime selection,
+profiles, storage and diagnostics, and [the acceptance notes](docs/launcher-rework.md)
+for the scope of the GTX 1070 comparison.
+
 
 ### Requirements
 
@@ -208,6 +209,7 @@ The following subcommands are implemented in `apps/victory/src/main.rs`. Use `--
 | `victory translate <paths...> --list` | Translate shaders and report unsupported programs |
 | `victory shaders <paths...>` | Precompile discoverable shaders into the local cache |
 | `victory warm --used` | Warm previously used host pipelines |
+| `victory cache-info` | Report the configured D3D12 host's shader translation identity |
 | `victory replay <folder> --loops 5 --timing detailed` | Replay a local GPU capture (diagnostics only) |
 
 For example:
