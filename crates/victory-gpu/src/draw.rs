@@ -458,6 +458,9 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// Whether the host TAAU upscaler replaced the prepass on this list and
+    /// is skipping intermediate FSR4 NewBE dispatches until postpass.
+    upscale_active: bool,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -1699,7 +1702,7 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
             }
-            if stage.shader.ambient.is_some() {
+            if stage.shader.ambient.is_some() || stage.shader.upscale.is_some() {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
             }
@@ -3171,6 +3174,12 @@ impl State {
             return;
         }
         self.flush_mesh_batch(list);
+        let upscale_role = crate::upscale::on()
+            .then(|| p.stages.first().and_then(|s| s.shader.upscale))
+            .flatten();
+        if upscale_role == Some(crate::upscale::Role::Mid) && self.upscale_active {
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -3179,6 +3188,34 @@ impl State {
                 crate::pipeline::builder_rests("one of its dispatches could not be bound");
             }
             return;
+        }
+        match upscale_role {
+            Some(crate::upscale::Role::Prepass) => {
+                self.upscale_active = false;
+                if self.try_upscale_prepass(list, p) {
+                    #[cfg(feature = "diagnostics")]
+                    list.note_op(|| self.op_text("host-upscale prepass".to_owned(), true));
+                    self.upscale_active = true;
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                    self.buffers_written(list);
+                    DISPATCHED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+            Some(crate::upscale::Role::Postpass) if self.upscale_active => {
+                self.upscale_active = false;
+                if self.try_upscale_postpass(list, p) {
+                    #[cfg(feature = "diagnostics")]
+                    list.note_op(|| self.op_text("host-upscale postpass".to_owned(), true));
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                    self.buffers_written(list);
+                    DISPATCHED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+            _ => {}
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
@@ -3221,6 +3258,153 @@ impl State {
         }
     }
 
+    fn bound_table_entry(
+        &self,
+        t: &crate::pipeline::Translated,
+        heap: &crate::descriptor::host::HostHeap,
+        kind: ResourceType,
+        (slot, offset): (u8, u32),
+    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        t.used.iter().find(|u| {
+            u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })?;
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
+            View::Shader(r, _) | View::Unordered(r, ..) => r,
+            _ => return None,
+        };
+        let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
+            Some(m) => m.1,
+            None => self.user_value(true, slot, RootType::Table, 0),
+        };
+        let host = crate::resource::host_resource(resource as This)?;
+        // SAFETY: a live resource.
+        let desc = unsafe { host.GetDesc() };
+        Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+    }
+
+    fn try_upscale_prepass(&self, list: &HostList, p: &HostPipeline) -> bool {
+        use crate::upscale::{CBV_SLOT, COLOR, DEPTH, INTERMEDIATE, MOTION, PREV_HISTORY, PrepassViews};
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let Some(heap) = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten()
+        else {
+            return false;
+        };
+        let Some(&Root::View(addr)) = self.roots_ref(true).get(CBV_SLOT) else {
+            once!("no host upscaler prepass: missing root CBV");
+            return false;
+        };
+        let Some(cbv) = root_view(list, addr, false) else {
+            once!("no host upscaler prepass: unresolved root CBV");
+            return false;
+        };
+        let Some((prev_desc, prev_history)) = self.bound_table_entry(t, heap, ResourceType::Srv, PREV_HISTORY) else {
+            once!("no host upscaler prepass: missing prev history");
+            return false;
+        };
+        let Some((mv_desc, motion)) = self.bound_table_entry(t, heap, ResourceType::Srv, MOTION) else {
+            once!("no host upscaler prepass: missing motion");
+            return false;
+        };
+        let Some((depth_desc, depth)) = self.bound_table_entry(t, heap, ResourceType::Srv, DEPTH) else {
+            once!("no host upscaler prepass: missing depth");
+            return false;
+        };
+        let Some((col_desc, color)) = self.bound_table_entry(t, heap, ResourceType::Srv, COLOR) else {
+            once!("no host upscaler prepass: missing color");
+            return false;
+        };
+        let Some((inter_desc, intermediate)) = self.bound_table_entry(t, heap, ResourceType::Uav, INTERMEDIATE) else {
+            once!("no host upscaler prepass: missing intermediate");
+            return false;
+        };
+        let ok_formats = prev_desc.Format.0 == 10
+            && col_desc.Format.0 == 10
+            && inter_desc.Format.0 == 10
+            && mv_desc.Format.0 == 34
+            && matches!(depth_desc.Format.0, 19..=22 | 39..=47);
+        let ok_sizes = (mv_desc.Width, mv_desc.Height) == (col_desc.Width, col_desc.Height)
+            && (depth_desc.Width, depth_desc.Height) == (col_desc.Width, col_desc.Height)
+            && (prev_desc.Width, prev_desc.Height) == (inter_desc.Width, inter_desc.Height)
+            && inter_desc.Width >= col_desc.Width
+            && inter_desc.Height >= col_desc.Height;
+        if !ok_formats || !ok_sizes {
+            once!(
+                prev_fmt = prev_desc.Format.0,
+                col_fmt = col_desc.Format.0,
+                mv_fmt = mv_desc.Format.0,
+                depth_fmt = depth_desc.Format.0,
+                "no host upscaler prepass: unexpected view layout"
+            );
+            return false;
+        }
+        crate::upscale::run_prepass(
+            list,
+            &PrepassViews {
+                cbv,
+                prev_history,
+                motion,
+                depth,
+                color,
+                intermediate,
+                disp_size: [inter_desc.Width as u32, inter_desc.Height],
+            },
+        )
+    }
+
+    fn try_upscale_postpass(&self, list: &HostList, p: &HostPipeline) -> bool {
+        use crate::upscale::{COLOR_OUT, HISTORY_OUT, PostpassViews, RESOLVED};
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let Some(heap) = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten()
+        else {
+            return false;
+        };
+        let Some((res_desc, resolved)) = self.bound_table_entry(t, heap, ResourceType::Srv, RESOLVED) else {
+            once!("no host upscaler postpass: missing resolved input");
+            return false;
+        };
+        let Some((hist_desc, history_out)) = self.bound_table_entry(t, heap, ResourceType::Uav, HISTORY_OUT) else {
+            once!("no host upscaler postpass: missing history output");
+            return false;
+        };
+        let Some((out_desc, color_out)) = self.bound_table_entry(t, heap, ResourceType::Uav, COLOR_OUT) else {
+            once!("no host upscaler postpass: missing color output");
+            return false;
+        };
+        if res_desc.Format.0 != 10
+            || hist_desc.Format.0 != 10
+            || out_desc.Format.0 != 10
+            || (res_desc.Width, res_desc.Height) != (out_desc.Width, out_desc.Height)
+            || (hist_desc.Width, hist_desc.Height) != (out_desc.Width, out_desc.Height)
+        {
+            once!(
+                res_fmt = res_desc.Format.0,
+                out_fmt = out_desc.Format.0,
+                "no host upscaler postpass: unexpected view layout"
+            );
+            return false;
+        }
+        crate::upscale::run_postpass(
+            list,
+            &PostpassViews {
+                resolved,
+                history_out,
+                color_out,
+                disp_size: [out_desc.Width as u32, out_desc.Height],
+            },
+        )
+    }
+
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
@@ -3232,35 +3416,15 @@ impl State {
         else {
             return false;
         };
-        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
-            t.used.iter().find(|u| {
-                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
-            })?;
-            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
-                return None;
-            };
-            let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
-                View::Shader(r, _) | View::Unordered(r, ..) => r,
-                _ => return None,
-            };
-            let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
-                Some(m) => m.1,
-                None => self.user_value(true, slot, RootType::Table, 0),
-            };
-            let host = crate::resource::host_resource(resource as This)?;
-            // SAFETY: a live resource.
-            let desc = unsafe { host.GetDesc() };
-            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
-        };
         let at = match role {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Reflection => REFLECTION,
         };
-        let image = entry(ResourceType::Uav, at);
+        let image = self.bound_table_entry(t, heap, ResourceType::Uav, at);
         let depth = match role {
-            Role::Resolve => entry(ResourceType::Srv, DEPTH),
+            Role::Resolve => self.bound_table_entry(t, heap, ResourceType::Srv, DEPTH),
             Role::Radiance | Role::Air | Role::Reflection => None,
         };
         let Some((of, image)) = image.filter(|_| role != Role::Resolve || depth.is_some()) else {
