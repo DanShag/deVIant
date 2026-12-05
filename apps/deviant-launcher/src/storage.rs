@@ -84,11 +84,8 @@ impl Preset {
         }
         settings.console = Console::SeriesS;
         settings.overrides.clear();
-        // These are the measured Pascal defaults, also used without overrides by modern builds.
+        // Keep VICTORY_SHADER_OPT unset so the runtime's default (including GUARD_BR) applies.
         if self == Self::Performance {
-            settings
-                .overrides
-                .insert("VICTORY_SHADER_OPT".into(), "127".into());
             settings
                 .overrides
                 .insert("VICTORY_RDNA_FLOAT".into(), "7".into());
@@ -902,7 +899,8 @@ mod tests {
         Preset::Performance.apply(&mut settings);
         assert_eq!(settings.paths, paths);
         assert_eq!(settings.logs, Path::new("logs"));
-        assert_eq!(settings.overrides.get("VICTORY_SHADER_OPT").unwrap(), "127");
+        assert!(!settings.overrides.contains_key("VICTORY_SHADER_OPT"));
+        assert_eq!(settings.overrides.get("VICTORY_RDNA_FLOAT").unwrap(), "7");
         Preset::Compatibility.apply(&mut settings);
         assert!(settings.overrides.is_empty());
     }

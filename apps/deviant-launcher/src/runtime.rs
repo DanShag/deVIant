@@ -88,10 +88,10 @@ pub const OPTIONS: &[OptionSpec] = &[
     },
     OptionSpec {
         name: "VICTORY_SHADER_OPT",
-        default: "127",
+        default: "255",
         values: &["0", "63", "127", "255"],
-        en: "Select an optimization mask. 0 disables all passes, 63 disables WIDE loads.",
-        ru: "Маска оптимизаций. 0 отключает все проходы, 63 отключает WIDE Loads.",
+        en: "Select an optimization mask. 0 disables all passes, 63 disables WIDE loads, 127 disables GUARD_BR.",
+        ru: "Маска оптимизаций. 0 отключает все проходы, 63 отключает WIDE Loads, 127 отключает GUARD_BR.",
         diagnostics: false,
         experimental: false,
     },
