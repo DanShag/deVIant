@@ -1760,23 +1760,43 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if filled < floor {
         return true;
     }
+    if let Some([budget, used, ..]) = memory
+        && crate::residency::is_vram_critical(budget, used)
+    {
+        return false;
+    }
     match memory {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+            used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept(Some(budget))
+                < budget / 100 * room_percent_for(budget)
         }
         None => filled < WITHOUT_BUDGET,
     }
 }
 
+#[cfg(any(windows, test))]
+fn targets_room_reserve_bytes(budget: Option<u64>, explicit_mb: Option<u64>) -> u64 {
+    if let Some(mb) = explicit_mb {
+        return mb.min(8192) << 20;
+    }
+    if budget.is_some_and(crate::residency::is_small_vram) {
+        1536 << 20
+    } else {
+        3072 << 20
+    }
+}
+
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
-/// before) less what such copies hold now.
+/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (default `1,536` MiB on
+/// `<= 8 GiB` cards matching Series S render-target footprint, `3,072` MiB
+/// on larger cards; `0`: none) less what such copies hold now.
 ///
 /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
 /// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
@@ -1791,15 +1811,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// their room kept, the queue stops that much earlier while the world
 /// loads and gets it back as the targets are made.
 #[cfg(windows)]
-pub(crate) fn targets_room_kept() -> u64 {
+pub(crate) fn targets_room_kept(budget: Option<u64>) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static EXPLICIT_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let explicit_mb = *EXPLICIT_MB.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
     });
+    let most = targets_room_reserve_bytes(budget, explicit_mb);
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
     most.saturating_sub(targets)
@@ -1831,14 +1851,22 @@ pub(crate) fn room_lately() -> bool {
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
 #[cfg(windows)]
-fn room_percent() -> u64 {
-    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+fn room_percent() -> Option<u64> {
+    static PERCENT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
+            .map(|percent| percent.clamp(50, 97))
     })
+}
+
+#[cfg(windows)]
+fn room_percent_for(budget: u64) -> u64 {
+    if let Some(explicit) = room_percent() {
+        return explicit;
+    }
+    if crate::residency::is_small_vram(budget) { 85 } else { 90 }
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -2108,7 +2136,7 @@ pub(crate) fn let_go_idle() {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
-                + targets_room_kept();
+                + targets_room_kept(Some(budget));
             crate::host::vram_keep(budget, used)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -4618,6 +4646,18 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    #[test]
+    fn targets_room_reserve_scales_for_small_vram() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(targets_room_reserve_bytes(None, None), 3072 * MIB);
+        assert_eq!(targets_room_reserve_bytes(Some(7067 * MIB), None), 1536 * MIB);
+        assert_eq!(targets_room_reserve_bytes(Some(8 * GIB), None), 1536 * MIB);
+        assert_eq!(targets_room_reserve_bytes(Some(12 * GIB), None), 3072 * MIB);
+        assert_eq!(targets_room_reserve_bytes(Some(7067 * MIB), Some(2048)), 2048 * MIB);
+        assert_eq!(targets_room_reserve_bytes(Some(12 * GIB), Some(10000)), 8192 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

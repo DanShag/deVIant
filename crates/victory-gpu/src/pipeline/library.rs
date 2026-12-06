@@ -12,16 +12,16 @@
 //!    graphics state); the next run hands those to the workers at
 //!    creation, during loading.
 //!
-//! Library calls overlap: the host documents the library as safe to use
-//! from several threads ("The pipeline library is thread-safe to use, and
-//! will internally synchronize as necessary", `CreatePipelineLibrary`,
-//! Thread Safety), with one exception kept here: two loads of the same
-//! pipeline are made one after the other ([`same_name`]). Under one lock of
-//! ours for every call, the eight workers made pipelines one at a time:
-//! 87 to 96 of 110 looks at each worker found it waiting for that lock
-//! (run 49), and an earlier run's 2,300 pipelines, all in the library, were
-//! still being loaded 46 s into the opening cutscene.
-//! `VICTORY_LIBRARY_LOCK=1`: one call at a time, as before.
+//! Library calls are serialised by default ([`one_call`]): while D3D12
+//! documents `ID3D12PipelineLibrary` as thread-safe ("The pipeline
+//! library is thread-safe to use, and will internally synchronize as
+//! necessary", `CreatePipelineLibrary`, Thread Safety), concurrent
+//! `LoadGraphicsPipeline` / `StorePipeline` calls across worker threads
+//! sharing static-sampler root signatures corrupt static-sampler filter
+//! state on NVIDIA Pascal (intermittent 3D LUT posterisation in `6318f669`).
+//! Cold compilation (`create`) runs outside `one_call()`, so cold worker
+//! builds still run in parallel. `VICTORY_LIBRARY_LOCK=0`: unlocked
+//! concurrent calls, as before.
 //!
 //! The library's file is mapped, not read into memory ([`Blob`]): the host
 //! keeps pointing into the bytes it was made from for as long as it lives,
@@ -425,11 +425,18 @@ fn same_name(name: &str) -> MutexGuard<'static, ()> {
     LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
-fn one_call() -> Option<MutexGuard<'static, ()>> {
+fn library_lock_enabled(env: Option<&std::ffi::OsStr>) -> bool {
+    env.is_none_or(|v| v != "0")
+}
+
+/// Serialises library calls (load, store, serialise) by default to avoid
+/// driver races corrupting static-sampler state in shared root signatures
+/// during concurrent `LoadGraphicsPipeline`; `VICTORY_LIBRARY_LOCK=0` opts out.
+/// Cold PSO compilation runs outside this lock.
+pub(super) fn one_call() -> Option<MutexGuard<'static, ()>> {
     static ON: OnceLock<bool> = OnceLock::new();
     static CALLING: Mutex<()> = Mutex::new(());
-    ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOCK").is_some_and(|v| v == "1"))
+    ON.get_or_init(|| library_lock_enabled(std::env::var_os("VICTORY_LIBRARY_LOCK").as_deref()))
         .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -930,5 +937,13 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn library_lock_defaults_on_and_honors_opt_out() {
+        use std::ffi::OsStr;
+        assert!(library_lock_enabled(None));
+        assert!(library_lock_enabled(Some(OsStr::new("1"))));
+        assert!(!library_lock_enabled(Some(OsStr::new("0"))));
     }
 }

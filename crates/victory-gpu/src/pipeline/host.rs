@@ -1086,6 +1086,38 @@ fn host_static_sampler_filter(filter: u32, keep_point_mip: bool) -> u32 {
     }
 }
 
+/// Separates byte-identical high-LOD (`>= 12.0`) static samplers within a
+/// single root signature by stepping duplicate `MaxLOD` values by `+1.0`
+/// (semantically identical for textures up to 4096+ px; preserves explicit
+/// low-LOD clamps such as `MaxLOD == 0.0`).
+fn dedup_static_sampler_max_lod(samplers: &mut [D3D12_STATIC_SAMPLER_DESC]) {
+    let key = |s: &D3D12_STATIC_SAMPLER_DESC| {
+        (
+            s.Filter.0,
+            s.AddressU.0,
+            s.AddressV.0,
+            s.AddressW.0,
+            s.MipLODBias.to_bits(),
+            s.MaxAnisotropy,
+            s.ComparisonFunc.0,
+            s.BorderColor.0,
+            s.MinLOD.to_bits(),
+            s.MaxLOD.to_bits(),
+            s.ShaderVisibility.0,
+        )
+    };
+    for i in 1..samplers.len() {
+        if !(12.0..1000.0).contains(&samplers[i].MaxLOD) {
+            continue;
+        }
+        while samplers[..i].iter().any(|prev| key(prev) == key(&samplers[i]))
+            && samplers[i].MaxLOD < 1000.0
+        {
+            samplers[i].MaxLOD += 1.0;
+        }
+    }
+}
+
 fn pipeline_root(
     host: &crate::host::Host,
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)],
@@ -1235,6 +1267,7 @@ fn pipeline_root(
         }
         bound.push(stage);
     }
+    dedup_static_sampler_max_lod(&mut samplers);
     let parameter = params.len() as u32;
     if let Some((kind, visibility)) = extra {
         params.push(D3D12_ROOT_PARAMETER1 {
@@ -1299,12 +1332,32 @@ fn graphics_desc(
     }
 }
 
+fn root_signature_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_SIGNATURE_CACHE").is_none_or(|v| v != "0"))
+}
+
+struct CachedRoot(ID3D12RootSignature);
+// SAFETY: `ID3D12RootSignature` is immutable after creation and free-threaded in D3D12.
+unsafe impl Send for CachedRoot {}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    use std::collections::HashMap;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use windows::core::Interface;
+
+    static CACHE: Mutex<Option<HashMap<(usize, Vec<u8>), CachedRoot>>> = Mutex::new(None);
+    static UNIQUE: AtomicUsize = AtomicUsize::new(0);
+    static REUSED: AtomicUsize = AtomicUsize::new(0);
+
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1326,7 +1379,7 @@ fn root_signature(
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    unsafe {
+    let bytes = unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1349,19 +1402,72 @@ fn root_signature(
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        device
-            .CreateRootSignature(0, bytes)
-            .map(|rs| (rs, bytes.to_vec()))
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+            .to_vec()
+    };
+
+    if !root_signature_cache_on() {
+        let _lib = super::library::one_call();
+        // SAFETY: `bytes` is a freshly serialized D3D12 root signature blob.
+        return unsafe { device.CreateRootSignature::<ID3D12RootSignature>(0, &bytes) }
+            .map(|rs| (rs, bytes))
             .inspect_err(|e| {
                 let msg = e.to_string();
                 tracing::warn!(error = %msg, "CreateRootSignature failed");
                 if let Some(hint) = root_signature_hint(&msg) {
                     tracing::warn!("{hint}");
                 }
-            })
+            });
     }
+
+    let device_key = device.as_raw() as usize;
+    let lookup_key = {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = cache.get_or_insert_with(HashMap::new);
+        let lookup_key = (device_key, bytes);
+        if let Some(existing) = map.get(&lookup_key) {
+            let reused = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if matches!(reused, 1 | 256 | 512 | 1024 | 1500) {
+                tracing::info!(
+                    unique = UNIQUE.load(Ordering::Relaxed),
+                    reused,
+                    "root signature cache hits"
+                );
+            }
+            return Ok((existing.0.clone(), lookup_key.1));
+        }
+        lookup_key
+    };
+
+    // Keep strict lock ordering `CALLING -> CACHE` across all D3D12 root/library creation.
+    let _lib = super::library::one_call();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = cache.get_or_insert_with(HashMap::new);
+    if let Some(existing) = map.get(&lookup_key) {
+        let reused = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if matches!(reused, 1 | 256 | 512 | 1024 | 1500) {
+            tracing::info!(
+                unique = UNIQUE.load(Ordering::Relaxed),
+                reused,
+                "root signature cache hits"
+            );
+        }
+        return Ok((existing.0.clone(), lookup_key.1));
+    }
+
+    // SAFETY: `lookup_key.1` is a freshly serialized D3D12 root signature blob.
+    let created = unsafe { device.CreateRootSignature::<ID3D12RootSignature>(0, &lookup_key.1) }
+        .inspect_err(|e| {
+            let msg = e.to_string();
+            tracing::warn!(error = %msg, "CreateRootSignature failed");
+            if let Some(hint) = root_signature_hint(&msg) {
+                tracing::warn!("{hint}");
+            }
+        })?;
+    let bytes_out = lookup_key.1.clone();
+    map.insert(lookup_key, CachedRoot(created.clone()));
+    UNIQUE.fetch_add(1, Ordering::Relaxed);
+    Ok((created, bytes_out))
 }
 
 /// Actionable context when host D3D12 rejects root signature flags `0xc00`
@@ -1901,5 +2007,75 @@ mod tests {
             assert_eq!(host_static_sampler_filter(other, false), other);
             assert_eq!(host_static_sampler_filter(other, true), other);
         }
+    }
+
+    #[test]
+    fn root_signature_deduplicates_identical_blobs_on_same_device() {
+        use windows::core::Interface;
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let sampler = |filter: D3D12_FILTER| D3D12_STATIC_SAMPLER_DESC {
+            Filter: filter,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK,
+            MinLOD: 0.0,
+            MaxLOD: 12.0,
+            ShaderRegister: 0,
+            RegisterSpace: SAMPLER_SPACE,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..Default::default()
+        };
+        let s1 = [sampler(D3D12_FILTER_MIN_MAG_MIP_LINEAR)];
+        let s2 = [sampler(D3D12_FILTER_MIN_MAG_MIP_POINT)];
+        let (a1, b1) = root_signature(&host.device, &[], &s1, false).expect("root a1");
+        let (a2, b2) = root_signature(&host.device, &[], &s1, false).expect("root a2");
+        let (b, _) = root_signature(&host.device, &[], &s2, false).expect("root b");
+        assert_eq!(b1, b2);
+        assert_eq!(a1.as_raw(), a2.as_raw());
+        assert_ne!(a1.as_raw(), b.as_raw());
+    }
+
+    #[test]
+    fn dedup_static_sampler_max_lod_separates_identical_high_lod_samplers() {
+        let samp = |reg: u32, filter: D3D12_FILTER, max_lod: f32| D3D12_STATIC_SAMPLER_DESC {
+            Filter: filter,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK,
+            MinLOD: 0.0,
+            MaxLOD: max_lod,
+            ShaderRegister: reg,
+            RegisterSpace: SAMPLER_SPACE,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..Default::default()
+        };
+        let mut high = [
+            samp(0, D3D12_FILTER_MIN_MAG_MIP_POINT, 12.0),
+            samp(1, D3D12_FILTER_MIN_MAG_MIP_LINEAR, 12.0),
+            samp(2, D3D12_FILTER_MIN_MAG_MIP_LINEAR, 12.0),
+            samp(3, D3D12_FILTER_MIN_MAG_MIP_LINEAR, 12.0),
+        ];
+        dedup_static_sampler_max_lod(&mut high);
+        assert_eq!(high[0].MaxLOD, 12.0);
+        assert_eq!(high[1].MaxLOD, 12.0);
+        assert_eq!(high[2].MaxLOD, 13.0);
+        assert_eq!(high[3].MaxLOD, 14.0);
+
+        let mut low = [
+            samp(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, 0.0),
+            samp(1, D3D12_FILTER_MIN_MAG_MIP_LINEAR, 0.0),
+        ];
+        dedup_static_sampler_max_lod(&mut low);
+        assert_eq!(low[0].MaxLOD, 0.0);
+        assert_eq!(low[1].MaxLOD, 0.0);
     }
 }

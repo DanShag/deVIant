@@ -37,11 +37,17 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+/// Latest reported local VRAM budget in bytes (0 if unknown).
+static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
-/// Asked once a second.
+/// [`SPARE_KEPT`] below 85 % on > 8 GiB cards ([`crate::host::keep_freed`]),
+/// tighter caps on <= 8 GiB cards to avoid WDDM paging spikes, else [`SPARE`].
+/// Asked once a second (or every 500 ms under VRAM pressure).
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    if let Some([budget, ..]) = memory {
+        LAST_BUDGET.store(budget, Ordering::Relaxed);
+    }
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
@@ -65,6 +71,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
+        Some([budget, used, ..]) if crate::residency::is_small_vram(budget) => {
+            let pct = u128::from(used) * 100;
+            if pct >= u128::from(budget) * 86 {
+                0
+            } else if !keep || pct >= u128::from(budget) * 82 {
+                1
+            } else if pct >= u128::from(budget) * 75 {
+                SPARE
+            } else {
+                4
+            }
+        }
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     }
@@ -96,9 +114,24 @@ pub(crate) fn on() -> bool {
 /// `indirect::tests::new_blocks_under_readers` never loses it). A block that
 /// every submission begun before its making has left behind ([`Ripe`]) has
 /// no such lists: pieces are cut from those first.
+fn ahead_override() -> Option<usize> {
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()))
+}
+
+fn ahead_for(override_val: Option<usize>, budget: Option<u64>) -> usize {
+    if let Some(n) = override_val {
+        return n;
+    }
+    match budget {
+        Some(b) if crate::residency::is_small_vram(b) => 4,
+        _ => 12,
+    }
+}
+
 fn ahead() -> usize {
-    static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    let b = LAST_BUDGET.load(Ordering::Relaxed);
+    ahead_for(ahead_override(), (b != 0).then_some(b))
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -603,6 +636,22 @@ mod tests {
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    #[test]
+    fn small_vram_caps_spare_blocks_and_ripe_ahead() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let gtx1070 = 7067 * MIB;
+        assert_eq!(spares(Some([gtx1070, 4500 * MIB, 0, 0]), true), 4);
+        assert_eq!(spares(Some([gtx1070, 5400 * MIB, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([gtx1070, 5850 * MIB, 0, 0]), true), 1);
+        assert_eq!(spares(Some([gtx1070, 6100 * MIB, 0, 0]), true), 0);
+        assert_eq!(spares(Some([gtx1070, 4500 * MIB, 0, 0]), false), 1);
+        assert_eq!(spares(Some([16 * GIB, 10 * GIB, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(ahead_for(None, Some(gtx1070)), 4);
+        assert_eq!(ahead_for(None, Some(16 * GIB)), 12);
+        assert_eq!(ahead_for(Some(8), Some(gtx1070)), 8);
     }
 
     #[test]
