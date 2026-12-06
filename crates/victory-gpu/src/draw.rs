@@ -489,6 +489,9 @@ pub(crate) struct State {
     /// [`State::heap_strides`] (`[1]`): `(list_key, heaps, gpu)`.
     /// Ported from CNF Larp (`LARP_FAST_HEAP_TABLES`, GPL-3.0-or-later).
     heap_tables: [(usize, [usize; 2], u64); 2],
+    /// Phase 1 `flush_mesh_batch` fast-bind and `root_srv_table` refresh dedup state
+    /// (`VICTORY_MESH_EXPAND_FAST_BIND`).
+    expand_fast: MeshExpandFastState,
 }
 
 impl Drop for State {
@@ -570,7 +573,96 @@ impl State {
         self.tables_gone = false;
         self.recording = 0;
         self.heap_tables = Default::default();
+        self.expand_fast.end_phase1();
     }
+}
+
+#[derive(Default)]
+struct MeshExpandFastState {
+    active: bool,
+    refreshed: std::collections::HashSet<(u64, u64)>,
+    bound: (usize, [usize; 2]),
+    skip_invariant: bool,
+}
+
+impl MeshExpandFastState {
+    fn begin_phase1(&mut self) {
+        self.active = true;
+        self.refreshed.clear();
+        self.bound = (0, [0; 2]);
+        self.skip_invariant = false;
+    }
+
+    fn end_phase1(&mut self) {
+        self.active = false;
+        self.refreshed.clear();
+        self.bound = (0, [0; 2]);
+        self.skip_invariant = false;
+    }
+
+    #[inline]
+    fn should_refresh(&mut self, shadow_id: u64, addr: u64) -> bool {
+        if !self.active || !mesh_expand_fast_bind_on() {
+            return true;
+        }
+        self.refreshed.insert((shadow_id, addr))
+    }
+
+    #[inline]
+    fn prepare_draw(
+        &mut self,
+        exp_root_raw: usize,
+        host_root_raw: usize,
+        host_heaps_set: bool,
+        host_heaps: [usize; 2],
+        next_heaps: [usize; 2],
+        safe: bool,
+    ) -> bool {
+        if mesh_expand_fast_bind_on()
+            && self.active
+            && safe
+            && host_heaps_set
+            && next_heaps == host_heaps
+            && exp_root_raw != 0
+            && host_root_raw == exp_root_raw
+            && self.bound == (exp_root_raw, host_heaps)
+        {
+            self.skip_invariant = true;
+            true
+        } else {
+            self.skip_invariant = false;
+            self.bound = (0, [0; 2]);
+            false
+        }
+    }
+
+    #[inline]
+    fn finish_draw(
+        &mut self,
+        ok: bool,
+        exp_root_raw: usize,
+        host_heaps_set: bool,
+        host_heaps: [usize; 2],
+        safe: bool,
+    ) {
+        self.skip_invariant = false;
+        if ok && self.active && safe && host_heaps_set && exp_root_raw != 0 {
+            self.bound = (exp_root_raw, host_heaps);
+        } else {
+            self.bound = (0, [0; 2]);
+        }
+    }
+}
+
+/// Whether `flush_mesh_batch` Phase 1 deduplicates `root_srv_table` refreshes
+/// and elides redundant invariant compute bindings/locks across matching
+/// `mesh-expansion` runs (`VICTORY_MESH_EXPAND_FAST_BIND=0` disables).
+#[inline]
+fn mesh_expand_fast_bind_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_MESH_EXPAND_FAST_BIND").is_none_or(|v| v != "0")
+    })
 }
 
 /// Whether the per-recording `(list, heaps, gpu)` cache for `heap_buffers` and
@@ -1678,7 +1770,9 @@ impl State {
     fn bind_from(&mut self, list: &HostList, p: &HostPipeline, compute: bool, title_compute: bool) -> bool {
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
-        self.early_textures(list, p, title_compute);
+        if !self.expand_fast.skip_invariant {
+            self.early_textures(list, p, title_compute);
+        }
         if crate::host::walls_trace() {
             self.walls_census(p, title_compute);
         }
@@ -1855,6 +1949,9 @@ impl State {
                         continue;
                     }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
+                        if self.expand_fast.skip_invariant {
+                            continue;
+                        }
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
@@ -1872,6 +1969,9 @@ impl State {
                         continue;
                     }
                     if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
+                        if self.expand_fast.skip_invariant {
+                            continue;
+                        }
                         // Ours: the shader inspects typed view kinds for its
                         // descriptor tables only (already mirrored by `tables`),
                         // so bind the strides buffer without sweeping the heap.
@@ -1964,7 +2064,9 @@ impl State {
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
-        list.twins_written();
+        if !self.expand_fast.skip_invariant {
+            list.twins_written();
+        }
         true
     }
 
@@ -2160,7 +2262,9 @@ impl State {
         // As for root descriptors (`root_view`): all that is left of the
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
-        if let Some((a, s)) = &shadow {
+        if let Some((a, s)) = &shadow
+            && self.expand_fast.should_refresh(s.id(), *a)
+        {
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
@@ -4152,6 +4256,7 @@ impl State {
         // Phase 1: Deferred, grouped, and coalesced `mesh-expansion`.
         let order = mesh_expand_group_order(&pending);
         let mut expanded = vec![false; pending.len()];
+        self.expand_fast.begin_phase1();
         let mut k = 0usize;
         while k < order.len() {
             let idx = order[k];
@@ -4166,9 +4271,23 @@ impl State {
             let run_len = packed_expand_run_len(&pending, &order, &m.expansion, k);
             self.pipeline = pending[idx].pipeline.as_raw() as usize;
             self.heaps = pending[idx].heaps.each_ref().map(|heap| heap.as_ref().map_or(0, |heap| heap.as_raw() as usize));
+            let exp_root_raw = m.expansion.root.as_raw() as usize;
+            let exp_safe = !m.expansion.stages.iter().any(|s| {
+                let t = s.translated();
+                t.stores || t.uav_writes
+            });
+            let continuation = self.expand_fast.prepare_draw(
+                exp_root_raw,
+                self.host_roots[1],
+                self.host_heaps_set,
+                self.host_heaps,
+                self.heaps,
+                exp_safe,
+            );
             std::mem::swap(&mut self.graphics, &mut pending[idx].graphics);
             let ok = self.bind_from(list, &m.expansion, true, false);
             std::mem::swap(&mut self.graphics, &mut pending[idx].graphics);
+            self.expand_fast.finish_draw(ok, exp_root_raw, self.host_heaps_set, self.host_heaps, exp_safe);
             if ok {
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| {
@@ -4217,13 +4336,16 @@ impl State {
                         );
                     }
                 }
-                self.drew(list, Some(&m.expansion));
+                if !continuation {
+                    self.drew(list, Some(&m.expansion));
+                }
                 for off in 0..run_len {
                     expanded[order[k + off]] = true;
                 }
             }
             k += run_len;
         }
+        self.expand_fast.end_phase1();
 
         // Phase 2: Single batched `UAV -> SRV` transition before rasterization.
         transition_to_srv(list);
@@ -6945,5 +7067,36 @@ mod record_hash_tests {
         assert!(!s.tables_gone);
         assert_eq!(s.recording, 0);
         assert_eq!(s.heap_tables, [(0, [0, 0], 0); 2]);
+    }
+
+    #[test]
+    fn mesh_expand_fast_state_dedups_refreshes_and_gates_continuations() {
+        let mut f = super::MeshExpandFastState::default();
+        assert!(f.should_refresh(1, 0x1000));
+        f.begin_phase1();
+        if super::mesh_expand_fast_bind_on() {
+            assert!(f.should_refresh(1, 0x1000));
+            assert!(!f.should_refresh(1, 0x1000));
+            assert!(f.should_refresh(1, 0x2000));
+            assert!(f.should_refresh(2, 0x1000));
+        }
+        assert!(!f.prepare_draw(100, 0, false, [0, 0], [1, 2], true));
+        f.finish_draw(true, 100, true, [1, 2], true);
+        assert!(!f.skip_invariant);
+        if super::mesh_expand_fast_bind_on() {
+            assert!(f.prepare_draw(100, 100, true, [1, 2], [1, 2], true));
+            assert!(f.skip_invariant);
+        }
+        f.finish_draw(true, 100, true, [1, 2], true);
+        // Heap or root change resets continuation:
+        assert!(!f.prepare_draw(100, 100, true, [1, 2], [3, 2], true));
+        f.finish_draw(true, 100, true, [1, 2], true);
+        assert!(!f.prepare_draw(200, 100, true, [1, 2], [1, 2], true));
+        // Unsafe expansion breaks continuation:
+        f.finish_draw(false, 200, true, [1, 2], true);
+        assert!(!f.prepare_draw(200, 200, true, [1, 2], [1, 2], true));
+        f.end_phase1();
+        assert!(!f.active);
+        assert!(f.should_refresh(1, 0x1000));
     }
 }
