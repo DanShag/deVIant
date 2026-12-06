@@ -434,8 +434,13 @@ fn mesh_indirect_signatures(
             ..Default::default()
         },
     ];
+    // `PackedIndirect` reserves 48-byte `SLOT` entries (`[RootUAV(u64), Dispatch(12)]`
+    // followed by `[RootSRV(u64), DrawInstanced(16)]` at `MESH_PACKED_DRAW_OFFSET`).
+    // Using `SLOT` as `ByteStride` lets a single `ExecuteIndirect(count, ...)` issue
+    // any contiguous run of matching `mesh-expansion` dispatches in the batch buffer.
+    const _: () = assert!(crate::indirect::batch::SLOT >= 20);
     let dispatch_desc = D3D12_COMMAND_SIGNATURE_DESC {
-        ByteStride: 20,
+        ByteStride: crate::indirect::batch::SLOT,
         NumArgumentDescs: dispatch_args.len() as u32,
         pArgumentDescs: dispatch_args.as_ptr(),
         NodeMask: 0,
@@ -1856,6 +1861,7 @@ mod tests {
             ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
             ..Default::default()
         });
+        // Verify both packed dispatch and raster command signatures build with `SLOT` byte stride.
         let (dispatch, draw) = mesh_indirect_signatures(&host.device, &cs_root, 0, &gfx_root, 0);
         assert!(dispatch.is_some());
         assert!(draw.is_some());

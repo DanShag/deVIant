@@ -577,6 +577,10 @@ fn mesh_kept(pipeline: usize) -> bool {
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
+static PACKED_EXPAND_DRAWS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static PACKED_EXPAND_CALLS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
 static PACKED_RASTER_DRAWS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static PACKED_RASTER_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -3781,19 +3785,15 @@ impl State {
             && let Some(commands) = mesh_indirect()
         {
             if let ExpandedWork::PackedIndirect { args, at, scratch, dispatch_sig, draw_sig, est } = work {
-                if self
-                    .mesh_batch
-                    .as_ref()
-                    .is_some_and(|b| !b.packed || b.scratch.as_raw() != scratch.as_raw())
-                {
+                if self.mesh_batch.as_ref().is_some_and(|b| {
+                    b.packed.as_ref().is_some_and(|ps| ps.resource.as_raw() != scratch.as_raw())
+                        || b.direct.as_ref().is_some_and(|ds| ds.resource.as_raw() == scratch.as_raw())
+                }) {
                     self.flush_mesh_batch(list);
                 }
-                if !self.bind_from(list, &m.expansion, true, false) {
-                    return false;
-                }
-                if self.mesh_batch.is_none() {
+                let batch = self.mesh_batch.get_or_insert_with(MeshBatch::new);
+                if batch.packed.is_none() {
                     // SAFETY: `scratch` is a live shared UAV buffer left in `NON_PIXEL_SHADER_RESOURCE` (or `COMMON`).
-                    let scratch_gpu = unsafe { scratch.GetGPUVirtualAddress() };
                     unsafe {
                         list.list.ResourceBarrier(&[transition(
                             scratch,
@@ -3801,37 +3801,28 @@ impl State {
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         )]);
                     }
-                    self.mesh_batch = Some(MeshBatch {
-                        scratch: scratch.clone(),
-                        scratch_gpu,
+                    batch.packed = Some(PackedScratch {
+                        resource: scratch.clone(),
                         capacity: commands.bytes,
                         cursor: 0,
-                        packed: true,
-                        pending: Vec::with_capacity(64),
                     });
                 }
-                self.mesh_batch.as_mut().expect("open mesh batch").cursor += est;
-                let l = &list.list;
-                #[cfg(feature = "diagnostics")]
-                list.note_op(|| format!("mesh-expansion [{}]", p.name));
-                // SAFETY: an open list with `batch.scratch` in `UNORDERED_ACCESS`; `dispatch_sig` sets `m.uav` and dispatches.
-                unsafe {
-                    l.ExecuteIndirect(dispatch_sig, 1, args, at, None::<&ID3D12Resource>, 0);
-                }
-                self.drew(list, Some(&m.expansion));
-                self.mesh_batch.as_mut().expect("open mesh batch").pending.push(PendingMeshDraw {
+                batch.packed.as_mut().expect("packed mesh scratch").cursor += est;
+                batch.pending.push(PendingMeshDraw {
                     pipeline: crate::object::retain(self.pipeline as This).expect("expanded mesh pipeline"),
                     graphics: self.graphics.clone(),
                     heaps: self.heaps.map(|heap| crate::object::retain(heap as This)),
                     stencil: self.stencil,
                     topology: self.topology,
                     topology_set: self.topology_set,
+                    uav_slot: m.uav,
                     srv_slot: m.srv,
                     group_vertices: m.group_vertices,
                     scratch_gpu: 0,
                     work: PendingRasterWork::PackedIndirect {
                         args: args.clone(),
                         at,
+                        dispatch_sig: dispatch_sig.clone(),
                         draw_sig: draw_sig.clone(),
                     },
                 });
@@ -3860,17 +3851,19 @@ impl State {
                 if self
                     .mesh_batch
                     .as_ref()
-                    .is_some_and(|b| b.packed || b.cursor + slice_bytes > b.capacity)
+                    .is_some_and(|b| b.direct.as_ref().is_some_and(|d| d.cursor + slice_bytes > d.capacity))
                 {
                     self.flush_mesh_batch(list);
                 }
-                if !self.bind_from(list, &m.expansion, true, false) {
-                    return false;
-                }
-                if self.mesh_batch.is_none() {
-                    let scratch = commands.next_scratch();
+                if self.mesh_batch.as_ref().is_none_or(|b| b.direct.is_none()) {
+                    let avoid = self
+                        .mesh_batch
+                        .as_ref()
+                        .and_then(|b| b.packed.as_ref().map(|p| p.resource.clone()))
+                        .or_else(|| self.batch.as_ref().and_then(|b| b.mesh_scratch.clone()));
+                    let scratch = commands.next_scratch_not(avoid.as_ref());
                     // SAFETY: `scratch` is a live shared UAV buffer left in `NON_PIXEL_SHADER_RESOURCE` (or `COMMON`).
-                    let scratch_gpu = unsafe { scratch.GetGPUVirtualAddress() };
+                    let gpu = unsafe { scratch.GetGPUVirtualAddress() };
                     unsafe {
                         list.list.ResourceBarrier(&[transition(
                             scratch,
@@ -3878,33 +3871,18 @@ impl State {
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         )]);
                     }
-                    self.mesh_batch = Some(MeshBatch {
-                        scratch: scratch.clone(),
-                        scratch_gpu,
+                    let batch = self.mesh_batch.get_or_insert_with(MeshBatch::new);
+                    batch.direct = Some(DirectScratch {
+                        resource: scratch.clone(),
+                        gpu,
                         capacity: commands.bytes,
                         cursor: 0,
-                        packed: false,
-                        pending: Vec::with_capacity(32),
                     });
                 }
                 let batch = self.mesh_batch.as_mut().expect("open mesh batch");
-                let slice_gpu = batch.scratch_gpu + batch.cursor;
-                batch.cursor += slice_bytes;
-                let l = &list.list;
-                #[cfg(feature = "diagnostics")]
-                list.note_op(|| format!("mesh-expansion [{}]", p.name));
-                // SAFETY: an open list with `batch.scratch` in `UNORDERED_ACCESS` and `slice_bytes` reserved at `slice_gpu`.
-                unsafe {
-                    l.SetComputeRootUnorderedAccessView(m.uav, slice_gpu);
-                    match work {
-                        ExpandedWork::Direct(groups) => l.Dispatch(groups, 1, 1),
-                        ExpandedWork::Indirect { args, at, commands, .. } => {
-                            l.ExecuteIndirect(&commands.dispatch, 1, args, at, None::<&ID3D12Resource>, 0);
-                        }
-                        ExpandedWork::PackedIndirect { .. } => unreachable!(),
-                    }
-                }
-                self.drew(list, Some(&m.expansion));
+                let direct = batch.direct.as_mut().expect("direct mesh scratch");
+                let slice_gpu = direct.gpu + direct.cursor;
+                direct.cursor += slice_bytes;
                 let raster_work = match work {
                     ExpandedWork::Direct(groups) => PendingRasterWork::Direct(groups),
                     ExpandedWork::Indirect { args, at, .. } => {
@@ -3912,13 +3890,14 @@ impl State {
                     }
                     ExpandedWork::PackedIndirect { .. } => unreachable!(),
                 };
-                self.mesh_batch.as_mut().expect("open mesh batch").pending.push(PendingMeshDraw {
+                batch.pending.push(PendingMeshDraw {
                     pipeline: crate::object::retain(self.pipeline as This).expect("expanded mesh pipeline"),
                     graphics: self.graphics.clone(),
                     heaps: self.heaps.map(|heap| crate::object::retain(heap as This)),
                     stencil: self.stencil,
                     topology: self.topology,
                     topology_set: self.topology_set,
+                    uav_slot: m.uav,
                     srv_slot: m.srv,
                     group_vertices: m.group_vertices,
                     scratch_gpu: slice_gpu,
@@ -4041,22 +4020,42 @@ impl State {
         ready
     }
 
-    /// Transitions the shared expanded-mesh scratch buffer once from `UAV` to
-    /// `NON_PIXEL_SHADER_RESOURCE` and issues every queued raster draw in order.
+    /// Runs deferred, grouped, and coalesced `mesh-expansion` dispatches,
+    /// transitions opened scratch buffers once from `UAV` to
+    /// `NON_PIXEL_SHADER_RESOURCE`, and issues every queued raster draw in order.
     pub(crate) fn flush_mesh_batch(&mut self, list: &HostList) {
         let Some(batch) = self.mesh_batch.take() else {
             return;
         };
-        // SAFETY: `batch.scratch` entered `UNORDERED_ACCESS` when opened and
-        // must always return to `NON_PIXEL_SHADER_RESOURCE`.
-        unsafe {
-            list.list.ResourceBarrier(&[crate::host::transition(
-                &batch.scratch,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
-        }
+        let transition_to_srv = |list: &HostList| {
+            let mut barriers = [
+                D3D12_RESOURCE_BARRIER::default(),
+                D3D12_RESOURCE_BARRIER::default(),
+            ];
+            let mut count = 0usize;
+            if let Some(packed) = &batch.packed {
+                barriers[count] = crate::host::transition(
+                    &packed.resource,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                );
+                count += 1;
+            }
+            if let Some(direct) = &batch.direct {
+                barriers[count] = crate::host::transition(
+                    &direct.resource,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                );
+                count += 1;
+            }
+            if count > 0 {
+                // SAFETY: each opened scratch buffer entered `UNORDERED_ACCESS` and returns to `NON_PIXEL_SHADER_RESOURCE`.
+                unsafe { list.list.ResourceBarrier(&barriers[..count]) };
+            }
+        };
         if batch.pending.is_empty() {
+            transition_to_srv(list);
             return;
         }
         let commands = mesh_indirect();
@@ -4068,8 +4067,93 @@ impl State {
         let saved_topology_set = self.topology_set;
         let l = &list.list;
         let mut pending = batch.pending;
+
+        // Phase 1: Deferred, grouped, and coalesced `mesh-expansion`.
+        let order = mesh_expand_group_order(&pending);
+        let mut expanded = vec![false; pending.len()];
+        let mut k = 0usize;
+        while k < order.len() {
+            let idx = order[k];
+            let Some(p) = crate::pipeline::host_pipeline(pending[idx].pipeline.as_raw() as This) else {
+                k += 1;
+                continue;
+            };
+            let Some(m) = p.mesh_draw.as_deref() else {
+                k += 1;
+                continue;
+            };
+            let run_len = packed_expand_run_len(&pending, &order, &m.expansion, k);
+            self.pipeline = pending[idx].pipeline.as_raw() as usize;
+            self.heaps = pending[idx].heaps.each_ref().map(|heap| heap.as_ref().map_or(0, |heap| heap.as_raw() as usize));
+            std::mem::swap(&mut self.graphics, &mut pending[idx].graphics);
+            let ok = self.bind_from(list, &m.expansion, true, false);
+            std::mem::swap(&mut self.graphics, &mut pending[idx].graphics);
+            if ok {
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| {
+                    if run_len > 1 {
+                        format!("mesh-expansion indirect x{run_len} [{}]", p.name)
+                    } else {
+                        format!("mesh-expansion [{}]", p.name)
+                    }
+                });
+                // SAFETY: an open list with `batch` scratch buffers in `UNORDERED_ACCESS` and non-aliasing slices.
+                unsafe {
+                    match &pending[idx].work {
+                        PendingRasterWork::PackedIndirect { args, at, dispatch_sig, .. } => {
+                            l.ExecuteIndirect(
+                                dispatch_sig,
+                                run_len as u32,
+                                args,
+                                *at,
+                                None::<&ID3D12Resource>,
+                                0,
+                            );
+                        }
+                        PendingRasterWork::Direct(groups) => {
+                            l.SetComputeRootUnorderedAccessView(pending[idx].uav_slot, pending[idx].scratch_gpu);
+                            l.Dispatch(*groups, 1, 1);
+                        }
+                        PendingRasterWork::Indirect { args, at } => {
+                            if let Some(commands) = commands {
+                                l.SetComputeRootUnorderedAccessView(pending[idx].uav_slot, pending[idx].scratch_gpu);
+                                l.ExecuteIndirect(&commands.dispatch, 1, args, *at, None::<&ID3D12Resource>, 0);
+                            }
+                        }
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                if matches!(pending[idx].work, PendingRasterWork::PackedIndirect { .. }) {
+                    let draws = PACKED_EXPAND_DRAWS.fetch_add(run_len as u64, Ordering::Relaxed)
+                        + run_len as u64;
+                    let calls = PACKED_EXPAND_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if calls.is_multiple_of(5000) {
+                        tracing::info!(
+                            draws,
+                            calls,
+                            avg = draws as f64 / calls as f64,
+                            "packed mesh-expansion ExecuteIndirect coalescing"
+                        );
+                    }
+                }
+                self.drew(list, Some(&m.expansion));
+                for off in 0..run_len {
+                    expanded[order[k + off]] = true;
+                }
+            }
+            k += run_len;
+        }
+
+        // Phase 2: Single batched `UAV -> SRV` transition before rasterization.
+        transition_to_srv(list);
+
+        // Phase 3: Raster in exact title draw order.
         let mut idx = 0usize;
         while idx < pending.len() {
+            if !expanded[idx] {
+                idx += 1;
+                continue;
+            }
             self.pipeline = pending[idx].pipeline.as_raw() as usize;
             self.heaps = pending[idx].heaps.each_ref().map(|heap| heap.as_ref().map_or(0, |heap| heap.as_raw() as usize));
             self.stencil = pending[idx].stencil;
@@ -4079,7 +4163,7 @@ impl State {
                 idx += 1;
                 continue;
             };
-            let run_len = packed_run_len(&pending, p, idx);
+            let run_len = packed_run_len(&pending, &expanded, p, idx);
             self.graphics = std::mem::take(&mut pending[idx].graphics);
             if self.prepare_for(list, false, true) {
                 if let Some(reference) = pending[idx].stencil
@@ -4122,7 +4206,7 @@ impl State {
                                 );
                             }
                         }
-                        PendingRasterWork::PackedIndirect { args, at, draw_sig } => {
+                        PendingRasterWork::PackedIndirect { args, at, draw_sig, .. } => {
                             l.ExecuteIndirect(
                                 draw_sig,
                                 run_len as u32,
@@ -4948,14 +5032,19 @@ impl State {
             self.batch = None;
         }
         self.synced();
-        let wave_reset = self.mesh_batch.as_ref().is_none_or(|b| !b.packed);
+        let wave_reset = self.mesh_batch.as_ref().is_none_or(|b| b.packed.is_none());
         let record = crate::indirect::batch::Record::MeshPacked { vertices, group_blocks, wave_reset };
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, record)
         {
             let scratch = b.mesh_scratch.get_or_insert_with(|| {
-                let s = commands.next_scratch().clone();
+                let avoid = self
+                    .mesh_batch
+                    .as_ref()
+                    .and_then(|mb| mb.direct.as_ref())
+                    .map(|d| &d.resource);
+                let s = commands.next_scratch_not(avoid).clone();
                 // SAFETY: `s` is a live shared UAV buffer.
                 let gpu = unsafe { s.GetGPUVirtualAddress() };
                 b.table.set_mesh_scratch(gpu, commands.bytes);
@@ -5081,7 +5170,7 @@ impl State {
                 if self
                     .mesh_batch
                     .as_ref()
-                    .is_some_and(|b| !b.packed || b.cursor + est > b.capacity)
+                    .is_some_and(|b| b.packed.as_ref().is_some_and(|p| p.cursor + est > p.capacity))
                 {
                     self.flush_mesh_batch(list);
                 }
@@ -5407,6 +5496,22 @@ fn mesh_multi_indirect_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_MULTI_INDIRECT").is_none_or(|v| v != "0"))
 }
 
+/// Whether consecutive matching `PackedIndirect` `mesh-expansion` dispatches
+/// inside a batch are coalesced into one `ExecuteIndirect(count, ...)` call
+/// (`VICTORY_MESH_EXPAND_MULTI=0` disables).
+fn mesh_expand_multi_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_EXPAND_MULTI").is_none_or(|v| v != "0"))
+}
+
+/// Whether Phase 1 `mesh-expansion` dispatches inside a unified batch are
+/// stably grouped by expansion PSO (`VICTORY_MESH_EXPAND_GROUP=0` keeps
+/// original submission order).
+fn mesh_expand_group_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_EXPAND_GROUP").is_none_or(|v| v != "0"))
+}
+
 /// Conservative per-draw group estimate used when reserving packed expansion
 /// scratch waves (`VICTORY_MESH_PACKED_EST`, default `48`).
 fn mesh_packed_est_groups() -> u64 {
@@ -5467,40 +5572,48 @@ fn same_raster_roots(p: &HostPipeline, a: &[Root], b: &[Root]) -> bool {
     true
 }
 
-fn packed_run_len(pending: &[PendingMeshDraw], p: &HostPipeline, start: usize) -> usize {
+fn packed_run_len(
+    pending: &[PendingMeshDraw],
+    expanded: &[bool],
+    p: &HostPipeline,
+    start: usize,
+) -> usize {
     if !mesh_multi_indirect_on() {
         return 1;
     }
-    packed_run_len_with(pending, |first, next| same_raster_roots(p, first, next), start)
+    packed_run_len_with(pending, expanded, |first, next| same_raster_roots(p, first, next), start)
+}
+
+fn heaps_of_raw(h: &[Option<windows::core::IUnknown>; 2]) -> [usize; 2] {
+    [
+        h[0].as_ref().map_or(0, |x| x.as_raw() as usize),
+        h[1].as_ref().map_or(0, |x| x.as_raw() as usize),
+    ]
 }
 
 fn packed_run_len_with(
     pending: &[PendingMeshDraw],
+    expanded: &[bool],
     mut roots_match: impl FnMut(&[Root], &[Root]) -> bool,
     start: usize,
 ) -> usize {
     let first = &pending[start];
-    let PendingRasterWork::PackedIndirect { args, at, draw_sig } = &first.work else {
+    let PendingRasterWork::PackedIndirect { args, at, draw_sig, .. } = &first.work else {
         return 1;
     };
     let stride = u64::from(crate::indirect::batch::SLOT);
-    let heaps_of = |h: &[Option<windows::core::IUnknown>; 2]| {
-        [
-            h[0].as_ref().map_or(0, |x| x.as_raw() as usize),
-            h[1].as_ref().map_or(0, |x| x.as_raw() as usize),
-        ]
-    };
-    let first_heaps = heaps_of(&first.heaps);
+    let first_heaps = heaps_of_raw(&first.heaps);
     let first_pipe = first.pipeline.as_raw();
     let mut run_len = 1usize;
-    for next in &pending[start + 1..] {
-        if next.pipeline.as_raw() != first_pipe
-            || heaps_of(&next.heaps) != first_heaps
+    for (off, next) in pending[start + 1..].iter().enumerate() {
+        if !expanded[start + 1 + off]
+            || next.pipeline.as_raw() != first_pipe
+            || heaps_of_raw(&next.heaps) != first_heaps
             || next.stencil != first.stencil
         {
             break;
         }
-        let PendingRasterWork::PackedIndirect { args: n_args, at: n_at, draw_sig: n_sig } = &next.work else {
+        let PendingRasterWork::PackedIndirect { args: n_args, at: n_at, draw_sig: n_sig, .. } = &next.work else {
             break;
         };
         if n_args.as_raw() != args.as_raw()
@@ -5513,6 +5626,97 @@ fn packed_run_len_with(
         run_len += 1;
     }
     run_len
+}
+
+fn packed_expand_run_len(
+    pending: &[PendingMeshDraw],
+    order: &[usize],
+    expansion: &HostPipeline,
+    start: usize,
+) -> usize {
+    if !mesh_expand_multi_on() {
+        return 1;
+    }
+    packed_expand_run_len_with(
+        pending,
+        order,
+        |first, next| same_raster_roots(expansion, first, next),
+        start,
+    )
+}
+
+fn packed_expand_run_len_with(
+    pending: &[PendingMeshDraw],
+    order: &[usize],
+    mut roots_match: impl FnMut(&[Root], &[Root]) -> bool,
+    start: usize,
+) -> usize {
+    let first = &pending[order[start]];
+    let PendingRasterWork::PackedIndirect { args, at, dispatch_sig, .. } = &first.work else {
+        return 1;
+    };
+    let stride = u64::from(crate::indirect::batch::SLOT);
+    let first_heaps = heaps_of_raw(&first.heaps);
+    let first_pipe = first.pipeline.as_raw();
+    let mut run_len = 1usize;
+    for &next_idx in &order[start + 1..] {
+        let next = &pending[next_idx];
+        if next.pipeline.as_raw() != first_pipe || heaps_of_raw(&next.heaps) != first_heaps {
+            break;
+        }
+        let PendingRasterWork::PackedIndirect { args: n_args, at: n_at, dispatch_sig: n_sig, .. } = &next.work else {
+            break;
+        };
+        if n_args.as_raw() != args.as_raw()
+            || n_sig.as_raw() != dispatch_sig.as_raw()
+            || *n_at != *at + (run_len as u64) * stride
+            || !roots_match(&first.graphics, &next.graphics)
+        {
+            break;
+        }
+        run_len += 1;
+    }
+    run_len
+}
+
+fn mesh_expand_group_order(pending: &[PendingMeshDraw]) -> Vec<usize> {
+    if !mesh_expand_group_on() || pending.len() <= 1 {
+        return (0..pending.len()).collect();
+    }
+    mesh_expand_group_order_with(pending, |item| {
+        let p = crate::pipeline::host_pipeline(item.pipeline.as_raw() as This)?;
+        let m = p.mesh_draw.as_deref()?;
+        if m.expansion.stages.iter().any(|s| {
+            let t = s.translated();
+            t.stores || t.uav_writes
+        }) {
+            return None;
+        }
+        Some(m.expansion.pso.as_raw() as usize)
+    })
+}
+
+fn mesh_expand_group_order_with(
+    pending: &[PendingMeshDraw],
+    mut expansion_pso: impl FnMut(&PendingMeshDraw) -> Option<usize>,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..pending.len()).collect();
+    if pending.len() <= 1 {
+        return order;
+    }
+    let mut keys = Vec::with_capacity(pending.len());
+    for item in pending {
+        let Some(pso) = expansion_pso(item) else {
+            return order;
+        };
+        let (kind_rank, args_raw, at) = match &item.work {
+            PendingRasterWork::PackedIndirect { args, at, .. } => (0u8, args.as_raw() as usize, *at),
+            PendingRasterWork::Direct(_) | PendingRasterWork::Indirect { .. } => (1u8, 0usize, 0u64),
+        };
+        keys.push((pso, kind_rank, args_raw, at));
+    }
+    order.sort_by_key(|&idx| keys[idx]);
+    order
 }
 
 /// Slice size for one batched indirect expanded mesh draw. The prison run
@@ -5530,7 +5734,12 @@ fn mesh_indirect_slice_bytes(group_bytes: u32, capacity: u64) -> u64 {
 enum PendingRasterWork {
     Direct(u32),
     Indirect { args: ID3D12Resource, at: u64 },
-    PackedIndirect { args: ID3D12Resource, at: u64, draw_sig: ID3D12CommandSignature },
+    PackedIndirect {
+        args: ID3D12Resource,
+        at: u64,
+        dispatch_sig: ID3D12CommandSignature,
+        draw_sig: ID3D12CommandSignature,
+    },
 }
 
 struct PendingMeshDraw {
@@ -5542,19 +5751,36 @@ struct PendingMeshDraw {
     stencil: Option<u32>,
     topology: u32,
     topology_set: bool,
+    uav_slot: u32,
     srv_slot: u32,
     group_vertices: u32,
     scratch_gpu: u64,
     work: PendingRasterWork,
 }
 
-struct MeshBatch {
-    scratch: ID3D12Resource,
-    scratch_gpu: u64,
+struct PackedScratch {
+    resource: ID3D12Resource,
     capacity: u64,
     cursor: u64,
-    packed: bool,
+}
+
+struct DirectScratch {
+    resource: ID3D12Resource,
+    gpu: u64,
+    capacity: u64,
+    cursor: u64,
+}
+
+struct MeshBatch {
+    packed: Option<PackedScratch>,
+    direct: Option<DirectScratch>,
     pending: Vec<PendingMeshDraw>,
+}
+
+impl MeshBatch {
+    fn new() -> Self {
+        Self { packed: None, direct: None, pending: Vec::with_capacity(64) }
+    }
 }
 
 /// The host command signature for one argument of `kind` with records
@@ -5591,6 +5817,15 @@ impl MeshIndirect {
     fn next_scratch(&self) -> &ID3D12Resource {
         let i = self.turn.fetch_add(1, Ordering::Relaxed) & 1;
         &self.scratches[i]
+    }
+
+    fn next_scratch_not(&self, avoid: Option<&ID3D12Resource>) -> &ID3D12Resource {
+        let s = self.next_scratch();
+        if avoid.is_some_and(|a| a.as_raw() == s.as_raw()) {
+            self.next_scratch()
+        } else {
+            s
+        }
     }
 }
 
@@ -6304,7 +6539,6 @@ mod tests {
         unsafe { host.device.CreateCommandSignature(&sig_desc, Some(&root_a), &mut sig).unwrap() };
         let sig = sig.unwrap();
         let buf = host.uav_buffer(4096).unwrap();
-
         let pipe_a: windows::core::IUnknown = root_a.clone().into();
         let pipe_b: windows::core::IUnknown = root_b.clone().into();
         let make_item = |pipe: &windows::core::IUnknown, stencil: Option<u32>, at: u64, slot0: u64| {
@@ -6315,12 +6549,14 @@ mod tests {
                 stencil,
                 topology: 4,
                 topology_set: false,
+                uav_slot: 0,
                 srv_slot: 0,
                 group_vertices: 384,
                 scratch_gpu: 0,
                 work: super::PendingRasterWork::PackedIndirect {
                     args: buf.clone(),
                     at,
+                    dispatch_sig: sig.clone(),
                     draw_sig: sig.clone(),
                 },
             }
@@ -6333,14 +6569,218 @@ mod tests {
             make_item(&pipe_a, Some(2), 5 * stride, 0x200), // slot gap -> stops
             make_item(&pipe_b, Some(2), 6 * stride, 0x200), // pipeline differs
         ];
+        let expanded = vec![true; pending.len()];
         let same0 = |a: &[super::Root], b: &[super::Root]| a.first() == b.first();
-        assert_eq!(super::packed_run_len_with(&pending, same0, 0), 2);
-        assert_eq!(super::packed_run_len_with(&pending, same0, 2), 1);
-        assert_eq!(super::packed_run_len_with(&pending, same0, 3), 1);
-        assert_eq!(super::packed_run_len_with(&pending, same0, 4), 1);
-        assert_eq!(super::packed_run_len_with(&pending, same0, 5), 1);
+        assert_eq!(super::packed_run_len_with(&pending, &expanded, same0, 0), 2);
+        assert_eq!(super::packed_run_len_with(&pending, &expanded, same0, 2), 1);
+        assert_eq!(super::packed_run_len_with(&pending, &expanded, same0, 3), 1);
+        assert_eq!(super::packed_run_len_with(&pending, &expanded, same0, 4), 1);
+        assert_eq!(super::packed_run_len_with(&pending, &expanded, same0, 5), 1);
         // If roots are ignored (depth-only pipeline), items 0..3 coalesce together:
-        assert_eq!(super::packed_run_len_with(&pending, |_, _| true, 0), 3);
+        assert_eq!(super::packed_run_len_with(&pending, &expanded, |_, _| true, 0), 3);
+        // A skipped expansion must break raster coalescing:
+        let mut partial = vec![true; pending.len()];
+        partial[1] = false;
+        assert_eq!(super::packed_run_len_with(&pending, &partial, |_, _| true, 0), 1);
+    }
+
+    #[test]
+    fn packed_expand_run_len_groups_contiguous_matching_slots() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let stride = u64::from(crate::indirect::batch::SLOT);
+        let make_root = |param: Option<D3D12_ROOT_PARAMETER>| -> ID3D12RootSignature {
+            let desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: u32::from(param.is_some()),
+                pParameters: param.as_ref().map_or(std::ptr::null(), |p| p),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut blob = None;
+            unsafe {
+                D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+                let blob = blob.unwrap();
+                let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+                host.device.CreateRootSignature(0, bytes).unwrap()
+            }
+        };
+        let root_a = make_root(Some(D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        }));
+        let root_b = make_root(None);
+        let dispatch_args = [
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+                ..Default::default()
+            },
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                ..Default::default()
+            },
+        ];
+        let sig_desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: crate::indirect::batch::SLOT,
+            NumArgumentDescs: dispatch_args.len() as u32,
+            pArgumentDescs: dispatch_args.as_ptr(),
+            NodeMask: 0,
+        };
+        let mut sig: Option<ID3D12CommandSignature> = None;
+        unsafe { host.device.CreateCommandSignature(&sig_desc, Some(&root_a), &mut sig).unwrap() };
+        let sig = sig.unwrap();
+        let buf = host.uav_buffer(4096).unwrap();
+
+        let pipe_a: windows::core::IUnknown = root_a.clone().into();
+        let pipe_b: windows::core::IUnknown = root_b.clone().into();
+        let make_item = |pipe: &windows::core::IUnknown, stencil: Option<u32>, at: u64, slot0: u64| {
+            super::PendingMeshDraw {
+                pipeline: pipe.clone(),
+                graphics: vec![super::Root::View(slot0)],
+                heaps: [None, None],
+                stencil,
+                topology: 4,
+                topology_set: false,
+                uav_slot: 0,
+                srv_slot: 0,
+                group_vertices: 384,
+                scratch_gpu: 0,
+                work: super::PendingRasterWork::PackedIndirect {
+                    args: buf.clone(),
+                    at,
+                    dispatch_sig: sig.clone(),
+                    draw_sig: sig.clone(),
+                },
+            }
+        };
+        // Interleaved slots: stencil differs on raster side (does not break expansion!),
+        // ordered via `order = [0, 2, 1, 3, 4]`.
+        let pending = vec![
+            make_item(&pipe_a, Some(1), 0, 0x100),
+            make_item(&pipe_b, Some(1), 3 * stride, 0x100),
+            make_item(&pipe_a, Some(2), stride, 0x100),
+            make_item(&pipe_a, Some(2), 2 * stride, 0x200), // root differs
+            make_item(&pipe_a, Some(2), 5 * stride, 0x100), // slot gap
+        ];
+        let order = [0usize, 2, 3, 4, 1];
+        let same0 = |a: &[super::Root], b: &[super::Root]| a.first() == b.first();
+        assert_eq!(super::packed_expand_run_len_with(&pending, &order, same0, 0), 2);
+        assert_eq!(super::packed_expand_run_len_with(&pending, &order, same0, 2), 1);
+        assert_eq!(super::packed_expand_run_len_with(&pending, &order, same0, 3), 1);
+        assert_eq!(super::packed_expand_run_len_with(&pending, &order, same0, 4), 1);
+        // Ignoring roots lets indices 0, 2, 3 (at = 0, stride, 2*stride) coalesce to 3:
+        assert_eq!(super::packed_expand_run_len_with(&pending, &order, |_, _| true, 0), 3);
+    }
+
+    #[test]
+    fn mesh_expand_group_order_groups_by_pso_and_sorts_packed_slots() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let stride = u64::from(crate::indirect::batch::SLOT);
+        let make_root = || -> ID3D12RootSignature {
+            let desc = D3D12_ROOT_SIGNATURE_DESC::default();
+            let mut blob = None;
+            unsafe {
+                D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+                let blob = blob.unwrap();
+                let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+                host.device.CreateRootSignature(0, bytes).unwrap()
+            }
+        };
+        let root_a = make_root();
+        let param = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        };
+        let cs_root: ID3D12RootSignature = unsafe {
+            let desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: 1,
+                pParameters: &param,
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut blob = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            host.device.CreateRootSignature(0, bytes).unwrap()
+        };
+        let dispatch_args = [
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+                ..Default::default()
+            },
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                ..Default::default()
+            },
+        ];
+        let sig_desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: crate::indirect::batch::SLOT,
+            NumArgumentDescs: dispatch_args.len() as u32,
+            pArgumentDescs: dispatch_args.as_ptr(),
+            NodeMask: 0,
+        };
+        let mut sig: Option<ID3D12CommandSignature> = None;
+        unsafe { host.device.CreateCommandSignature(&sig_desc, Some(&cs_root), &mut sig).unwrap() };
+        let sig = sig.unwrap();
+        let buf = host.uav_buffer(4096).unwrap();
+        let pipe_a: windows::core::IUnknown = root_a.clone().into();
+        let pipe_b: windows::core::IUnknown = cs_root.clone().into();
+        let pipe_c: windows::core::IUnknown = buf.clone().into();
+        let make_packed = |pipe: &windows::core::IUnknown, at: u64| super::PendingMeshDraw {
+            pipeline: pipe.clone(),
+            graphics: Vec::new(),
+            heaps: [None, None],
+            stencil: None,
+            topology: 4,
+            topology_set: false,
+            uav_slot: 0,
+            srv_slot: 0,
+            group_vertices: 384,
+            scratch_gpu: 0,
+            work: super::PendingRasterWork::PackedIndirect {
+                args: buf.clone(),
+                at,
+                dispatch_sig: sig.clone(),
+                draw_sig: sig.clone(),
+            },
+        };
+        let make_direct = |pipe: &windows::core::IUnknown| super::PendingMeshDraw {
+            pipeline: pipe.clone(),
+            graphics: Vec::new(),
+            heaps: [None, None],
+            stencil: None,
+            topology: 4,
+            topology_set: false,
+            uav_slot: 0,
+            srv_slot: 0,
+            group_vertices: 384,
+            scratch_gpu: 0x1000,
+            work: super::PendingRasterWork::Direct(4),
+        };
+        let pending = vec![
+            make_packed(&pipe_b, 3 * stride), // idx 0: PSO 20, packed slot 3
+            make_direct(&pipe_a),             // idx 1: PSO 10, direct
+            make_packed(&pipe_a, 2 * stride), // idx 2: PSO 10, packed slot 2
+            make_packed(&pipe_c, stride),     // idx 3: PSO 10 (shared with pipe_a), packed slot 1
+            make_packed(&pipe_b, 0),          // idx 4: PSO 20, packed slot 0
+        ];
+        let pso_of = |item: &super::PendingMeshDraw| -> Option<usize> {
+            let raw = item.pipeline.as_raw();
+            if raw == pipe_b.as_raw() { Some(20) } else { Some(10) }
+        };
+        // Expect PSO 10 first: packed slots ascending (idx 3 @ slot 1, idx 2 @ slot 2), then direct (idx 1);
+        // then PSO 20: idx 4 @ slot 0, idx 0 @ slot 3.
+        assert_eq!(super::mesh_expand_group_order_with(&pending, pso_of), vec![3, 2, 1, 4, 0]);
+        // Any `None` falls back to identity submission order:
+        assert_eq!(super::mesh_expand_group_order_with(&pending, |_| None), vec![0, 1, 2, 3, 4]);
     }
 }
 
