@@ -245,6 +245,45 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+#[cfg(windows)]
+struct SpareState(crate::draw::State);
+
+// SAFETY: only cleared states (`State::recycle_clear`) enter `SPARE_STATES`,
+// holding no active COM interfaces or references across threads.
+#[cfg(windows)]
+unsafe impl Send for SpareState {}
+
+/// Recycled draw [`State`]s with retained `Vec`/`HashMap` capacities
+/// (`VICTORY_OPT_LIST_REUSE=0` disables).
+/// Ported from CNF Larp (`LARP_OPT_LIST_REUSE`, GPL-3.0-or-later).
+#[cfg(windows)]
+static SPARE_STATES: std::sync::Mutex<Vec<SpareState>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether command-list `State` reuse and batched `recycle` locking are enabled
+/// (`VICTORY_OPT_LIST_REUSE=0` disables).
+/// Ported from CNF Larp (`LARP_OPT_LIST_REUSE`, GPL-3.0-or-later).
+#[cfg(windows)]
+fn opt_list_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_LIST_REUSE").is_none_or(|v| v != "0"))
+}
+
+/// Returns a recycled [`State`] bound to `pipeline` (or a fresh default if empty).
+#[cfg(windows)]
+fn fresh_state(pipeline: This) -> crate::draw::State {
+    let mut state = if opt_list_reuse() {
+        SPARE_STATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .map_or_else(crate::draw::State::default, |s| s.0)
+    } else {
+        crate::draw::State::default()
+    };
+    state.set_pipeline(pipeline);
+    state
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -278,6 +317,45 @@ fn fresh_list() -> Option<crate::host::HostList> {
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
+        return;
+    }
+    if opt_list_reuse() {
+        let mut states = Vec::with_capacity(lists.len());
+        let mut to_idle = Vec::with_capacity(lists.len());
+        let mut projected = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+        for (i, Detached { host, _uploads, mut _state }) in lists.into_iter().enumerate() {
+            _state.recycle_clear();
+            states.push(SpareState(_state));
+            drop(_uploads);
+            if !ran.contains(&i) || projected >= IDLE_MOST.0 {
+                continue;
+            }
+            // As the title's reset does: what the list kept for its commands
+            // goes, its allocators stay.
+            host.reset();
+            let bytes = host.scratch_kept();
+            to_idle.push((host, bytes));
+            projected += 1;
+        }
+        if !states.is_empty() {
+            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            for state in states {
+                if spare.len() < IDLE_MOST.0 {
+                    spare.push(state);
+                } else {
+                    break;
+                }
+            }
+        }
+        if !to_idle.is_empty() {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            for (host, bytes) in to_idle {
+                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                    idle.0.push(Idle(host, bytes));
+                    idle.1 += bytes;
+                }
+            }
+        }
         return;
     }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
@@ -428,7 +506,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let state = std::mem::replace(
+            &mut *list.state.lock().unwrap_or_else(|e| e.into_inner()),
+            fresh_state(std::ptr::null()),
+        );
         let no_waits = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let first_entry = parts.len() - 1;
         let first_place = parts[first_entry].1.len();
@@ -500,8 +581,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             };
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+            let state = std::mem::replace(
+                &mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()),
+                fresh_state(std::ptr::null()),
+            );
             (host, uploads, state)
         };
         order.push(taken.len());
@@ -624,11 +707,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
             }
         }),
         #[cfg(windows)]
-        state: {
-            let mut state = crate::draw::State::default();
-            state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
-        },
+        state: std::sync::Mutex::new(fresh_state(pipeline)),
         #[cfg(windows)]
         earlier: Vec::new(),
         #[cfg(windows)]

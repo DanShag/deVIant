@@ -503,6 +503,31 @@ fn bury_lag() -> u64 {
     })
 }
 
+/// Whether retired GPU objects drop on the dedicated `victory-reaper` thread
+/// (`VICTORY_OPT_REAPER=0` disables).
+/// Ported from CNF Larp (`LARP_OPT_RELEASE_HELD`, GPL-3.0-or-later).
+fn opt_reaper() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_REAPER").is_none_or(|v| v != "0"))
+}
+
+fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<Vec<(u64, Retired)>>> {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<Vec<(u64, Retired)>>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(u64, Retired)>>(64);
+        std::thread::Builder::new()
+            .name("victory-reaper".into())
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    drop(batch);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    })
+    .as_ref()
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
@@ -516,7 +541,12 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    if opt_reaper()
+        && let Some(tx) = reaper_tx()
+        && let Err(std::sync::mpsc::TrySendError::Full(batch) | std::sync::mpsc::TrySendError::Disconnected(batch)) = tx.try_send(done)
+    {
+        drop(batch);
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and

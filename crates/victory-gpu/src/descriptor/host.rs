@@ -193,6 +193,10 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// Mirror of last-written `strides` dwords to elide redundant write-combined
+    /// writes (`VICTORY_OPT_VIEW_MIRROR=0` disables).
+    /// Ported from CNF Larp (`LARP_OPT_VIEW_MIRROR`, GPL-3.0-or-later).
+    strides_held: Box<[std::sync::atomic::AtomicU32]>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1682,6 +1686,13 @@ impl HostHeap {
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            strides_held: (0..if strides.is_some() {
+                victory_shader::emit::SLOT_STRIDES_COUNT as usize
+            } else {
+                0
+            })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -2836,6 +2847,15 @@ impl HostHeap {
         stale
     }
 
+    /// Whether duplicate `SLOT_STRIDES` writes are elided via `strides_held`
+    /// (`VICTORY_OPT_VIEW_MIRROR=0` disables).
+    /// Ported from CNF Larp (`LARP_OPT_VIEW_MIRROR`, GPL-3.0-or-later).
+    #[inline]
+    fn opt_view_mirror() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_VIEW_MIRROR").is_none_or(|v| v != "0"))
+    }
+
     /// Writes `word` (stride | format kind) for view-heap slot `index` into
     /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
     #[inline]
@@ -2843,6 +2863,12 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
+            if Self::opt_view_mirror()
+                && let Some(held) = self.strides_held.get(index as usize)
+                && held.swap(word, std::sync::atomic::Ordering::Relaxed) == word
+            {
+                return;
+            }
             // SAFETY: inside the mapping; shaders read it while we write (a
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
@@ -6219,5 +6245,29 @@ mod bake_flip_tests {
         null_for(&View::Constant(0x1_0000_0000, 256), heap.cpu(0));
         // SAFETY: plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn opt_view_mirror_elides_duplicate_stride_writes() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let Some((_, _, data)) = heap.strides else {
+            panic!("view heap should allocate strides table");
+        };
+        if !HostHeap::opt_view_mirror() {
+            return;
+        }
+        heap.write_stride(0, 16);
+        // SAFETY: slot 0 is within `SLOT_STRIDES_COUNT`.
+        unsafe {
+            assert_eq!(*(data as *const u32), 16);
+            // Sentinel write to detect whether an identical value skips the WC store.
+            (data as *mut u32).write_volatile(999);
+            heap.write_stride(0, 16);
+            assert_eq!(*(data as *const u32), 999);
+            heap.write_stride(0, 32);
+            assert_eq!(*(data as *const u32), 32);
+        }
     }
 }

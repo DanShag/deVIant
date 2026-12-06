@@ -485,6 +485,10 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// Per-recording cache for [`State::heap_buffers`] (`[0]`) and
+    /// [`State::heap_strides`] (`[1]`): `(list_key, heaps, gpu)`.
+    /// Ported from CNF Larp (`LARP_FAST_HEAP_TABLES`, GPL-3.0-or-later).
+    heap_tables: [(usize, [usize; 2], u64); 2],
 }
 
 impl Drop for State {
@@ -520,6 +524,64 @@ impl State {
         self.root_uav_slots.clear();
         self.tables_gone = true;
     }
+
+    /// Clears all draw state while retaining allocated `Vec`/`HashMap` capacities
+    /// for recycled command lists and resets. Any unreleased dynamic descriptor
+    /// slots are returned cleanly.
+    /// Adapted from CNF Larp (`LARP_OPT_LIST_REUSE`, GPL-3.0-or-later).
+    pub(crate) fn recycle_clear(&mut self) {
+        self.pipeline = 0;
+        self.heaps = [0; 2];
+        self.graphics.clear();
+        self.compute.clear();
+        self.vertex = [VertexView::default(); 32];
+        self.index = IndexView::default();
+        self.targets.clear();
+        self.depth = 0;
+        self.depth_state = 0;
+        self.topology = 0;
+        self.topology_set = false;
+        self.color_views.clear();
+        self.depth_view = None;
+        self.host_targets = None;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.blend = None;
+        self.stencil = None;
+        self.host_stencil = None;
+        self.depth_bounds = None;
+        self.mesh_batch = None;
+        self.window = None;
+        self.batch = None;
+        #[cfg(feature = "diagnostics")]
+        self.user.clear();
+        self.ambient_tables.clear();
+        self.upscale_active = false;
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.host_heaps_set = false;
+        self.fresh_tables.clear();
+        for (heap, first, n) in self.dynamic.drain(..) {
+            crate::descriptor::release_dynamic(heap, first, n);
+        }
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.tables_gone = false;
+        self.recording = 0;
+        self.heap_tables = Default::default();
+    }
+}
+
+/// Whether the per-recording `(list, heaps, gpu)` cache for `heap_buffers` and
+/// `heap_strides` is active (`VICTORY_FAST_HEAP_TABLES=0` disables).
+/// Ported from CNF Larp (`LARP_FAST_HEAP_TABLES`, GPL-3.0-or-later).
+#[inline]
+fn fast_heap_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_FAST_HEAP_TABLES").is_none_or(|v| v != "0")
+    })
 }
 
 /// An experiment on the title's scissor rectangles (`VICTORY_SCISSOR_TEST=full`):
@@ -1057,7 +1119,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        *self = State::default();
+        self.recycle_clear();
         self.pipeline = pipeline as usize;
     }
 
@@ -1319,6 +1381,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.host_stencil = None;
+        self.heap_tables = Default::default();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2123,7 +2186,15 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        let list_key = list.list.as_raw() as usize;
+        if fast_heap_tables()
+            && self.heap_tables[0].0 == list_key
+            && self.heap_tables[0].1 == self.heaps
+            && self.heap_tables[0].2 != 0
+        {
+            return Some(self.heap_tables[0].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -2132,6 +2203,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        self.heap_tables[0] = (list_key, self.heaps, gpu);
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
@@ -2183,7 +2255,15 @@ impl State {
     /// The GPU address of the bound view heap's stride/kind table without
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
-    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+    fn heap_strides(&mut self, list: &HostList) -> Option<u64> {
+        let list_key = list.list.as_raw() as usize;
+        if fast_heap_tables()
+            && self.heap_tables[1].0 == list_key
+            && self.heap_tables[1].1 == self.heaps
+            && self.heap_tables[1].2 != 0
+        {
+            return Some(self.heap_tables[1].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -2192,6 +2272,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        self.heap_tables[1] = (list_key, self.heaps, gpu);
         // Tag bit 1 (distinct from `heap_buffers`'s `| 1` and aligned guest pointers).
         if list.first_use(gpu as usize | 2)
             && let Some(buffer) = host.strides_buffer()
@@ -6836,5 +6917,33 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+
+    #[test]
+    fn state_recycle_clear_clears_fields_and_preserves_capacity() {
+        let mut s = super::State::default();
+        s.pipeline = 0x1234;
+        s.heaps = [0x10, 0x20];
+        s.graphics.push(super::Root::View(7));
+        s.targets.push(0x99);
+        s.host_pipeline = 0x5678;
+        s.host_heaps_set = true;
+        s.tables_gone = true;
+        s.recording = 42;
+        s.heap_tables = [(1, [2, 3], 4), (5, [6, 7], 8)];
+        let cap_g = s.graphics.capacity();
+        let cap_t = s.targets.capacity();
+        s.recycle_clear();
+        assert_eq!(s.pipeline, 0);
+        assert_eq!(s.heaps, [0, 0]);
+        assert!(s.graphics.is_empty());
+        assert!(s.targets.is_empty());
+        assert_eq!(s.graphics.capacity(), cap_g);
+        assert_eq!(s.targets.capacity(), cap_t);
+        assert_eq!(s.host_pipeline, 0);
+        assert!(!s.host_heaps_set);
+        assert!(!s.tables_gone);
+        assert_eq!(s.recording, 0);
+        assert_eq!(s.heap_tables, [(0, [0, 0], 0); 2]);
     }
 }
