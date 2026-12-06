@@ -1154,6 +1154,17 @@ mod tests {
     }
 }
 
+/// Total byte size of one batched-indirect scratch buffer in [`HostList::batch_place`].
+const fn batch_args_buffer_bytes() -> u64 {
+    use crate::indirect::batch::{JOBS, MESH_PACKED_DRAW_OFFSET, SLOT};
+    // Extra 256-byte tail padding (aligned, >= MESH_PACKED_DRAW_OFFSET) so a
+    // `PackedIndirect` draw command starting at `MESH_PACKED_DRAW_OFFSET` in
+    // the final slot has a full `ByteStride = SLOT` bytes inside the buffer.
+    let bytes = (BATCHES as u64) * (JOBS as u64) * (SLOT as u64) + 256;
+    assert!(bytes >= (BATCHES as u64) * (JOBS as u64) * (SLOT as u64) + MESH_PACKED_DRAW_OFFSET);
+    bytes
+}
+
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
@@ -7355,7 +7366,7 @@ impl HostList {
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
             let made = take_batch_arg().or_else(|| {
-                let size = u64::from(BATCHES * JOBS * SLOT);
+                let size = batch_args_buffer_bytes();
                 let made = host()?.uav_buffer(size)?;
                 name(&made, || format!("indirect batches {size:#x}"));
                 Some(made)
@@ -10952,6 +10963,14 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert!(low.contains("0xc00") && low.contains("Agility SDK"));
         let err = super::shader_model_warning(None, Some("E_INVALIDARG")).unwrap();
         assert!(err.contains("E_INVALIDARG") && err.contains("Agility SDK"));
+    }
+
+    #[test]
+    fn batch_args_buffer_covers_final_packed_draw_stride() {
+        use crate::indirect::batch::{JOBS, MESH_PACKED_DRAW_OFFSET, SLOT};
+        let last_slot_start = u64::from((super::BATCHES * JOBS - 1) * SLOT);
+        let draw_end = last_slot_start + MESH_PACKED_DRAW_OFFSET + u64::from(SLOT);
+        assert!(draw_end <= super::batch_args_buffer_bytes());
     }
 }
 

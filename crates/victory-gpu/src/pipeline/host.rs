@@ -460,8 +460,13 @@ fn mesh_indirect_signatures(
             ..Default::default()
         },
     ];
+    // `PackedIndirect` reserves 48-byte `SLOT` entries (`[RootUAV(u64), Dispatch(12)]`
+    // followed by `[RootSRV(u64), DrawInstanced(16)]` at `MESH_PACKED_DRAW_OFFSET`).
+    // Using `SLOT` as `ByteStride` lets a single `ExecuteIndirect(count, ...)` issue
+    // any contiguous run of matching `mesh-raster` draws in the batch buffer.
+    const _: () = assert!(crate::indirect::batch::SLOT >= 24);
     let draw_desc = D3D12_COMMAND_SIGNATURE_DESC {
-        ByteStride: 24,
+        ByteStride: crate::indirect::batch::SLOT,
         NumArgumentDescs: draw_args.len() as u32,
         pArgumentDescs: draw_args.as_ptr(),
         NodeMask: 0,
@@ -1809,5 +1814,50 @@ mod tests {
         assert!(root_signature_hint("CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED unsupported").is_some());
         assert!(root_signature_hint("0x80070057 (E_INVALIDARG)").is_some());
         assert_eq!(root_signature_hint("unrelated resource failure"), None);
+    }
+
+    #[test]
+    fn mesh_indirect_signatures_build_with_slot_stride() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let make_root = |param: D3D12_ROOT_PARAMETER| -> ID3D12RootSignature {
+            let desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: 1,
+                pParameters: &param,
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut blob = None;
+            let mut err = None;
+            unsafe {
+                D3D12SerializeRootSignature(
+                    &desc,
+                    D3D_ROOT_SIGNATURE_VERSION_1,
+                    &mut blob,
+                    Some(&mut err),
+                )
+                .expect("serialize root");
+                let blob = blob.unwrap();
+                let bytes = std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                );
+                host.device.CreateRootSignature(0, bytes).expect("create root")
+            }
+        };
+        let cs_root = make_root(D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        });
+        let gfx_root = make_root(D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+            ..Default::default()
+        });
+        let (dispatch, draw) = mesh_indirect_signatures(&host.device, &cs_root, 0, &gfx_root, 0);
+        assert!(dispatch.is_some());
+        assert!(draw.is_some());
     }
 }
