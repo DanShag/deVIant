@@ -1065,6 +1065,27 @@ fn bytecode(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
     }
 }
 
+/// Returns whether `VICTORY_KEEP_POINT_MIP=1` disables the host `0x14 -> 0x15` filter upgrade.
+fn keep_point_mip() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var_os("VICTORY_KEEP_POINT_MIP").is_some_and(|v| v == "1"))
+}
+
+/// Upgrades standard bilinear point-mip filtering (`0x14`,
+/// `D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT`) to trilinear (`0x15`,
+/// `D3D12_FILTER_MIN_MAG_MIP_LINEAR`) on the host. On GTX 1070 (Pascal),
+/// `0x14` degrades 3D LUT / `Texture3D` `SampleLevel(..., 0.0)` sampling
+/// in the tonemapper (`6318f669e4f17d65`) to nearest-neighbor steps;
+/// `0x15` is identical for single-mip textures and `LOD = 0` while
+/// eliminating the banding. Set `VICTORY_KEEP_POINT_MIP=1` to bypass.
+fn host_static_sampler_filter(filter: u32, keep_point_mip: bool) -> u32 {
+    if !keep_point_mip && filter == 0x14 {
+        0x15
+    } else {
+        filter
+    }
+}
+
 fn pipeline_root(
     host: &crate::host::Host,
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)],
@@ -1091,6 +1112,7 @@ fn pipeline_root(
     let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
     let mut samplers = Vec::new();
     let mut bound = Vec::new();
+    let keep_point = keep_point_mip();
     for &(shader, visibility) in stages {
         let t = &shader.translated()?.host;
         let mut stage = Stage {
@@ -1191,8 +1213,12 @@ fn pipeline_root(
             }
         }
         for (n, s) in t.static_samplers.iter().enumerate() {
+            let filter = host_static_sampler_filter(
+                s.filter_for_host(aniso_point_mip_supported),
+                keep_point,
+            );
             samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+                Filter: D3D12_FILTER(filter as i32),
                 AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                 AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                 AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
@@ -1865,5 +1891,15 @@ mod tests {
         let (dispatch, draw) = mesh_indirect_signatures(&host.device, &cs_root, 0, &gfx_root, 0);
         assert!(dispatch.is_some());
         assert!(draw.is_some());
+    }
+
+    #[test]
+    fn host_static_sampler_filter_upgrades_point_mip_bilinear() {
+        assert_eq!(host_static_sampler_filter(0x14, false), 0x15);
+        assert_eq!(host_static_sampler_filter(0x14, true), 0x14);
+        for other in [0x00, 0x15, 0x54, 0x55, 0x94, 0x114, 0x194] {
+            assert_eq!(host_static_sampler_filter(other, false), other);
+            assert_eq!(host_static_sampler_filter(other, true), other);
+        }
     }
 }
