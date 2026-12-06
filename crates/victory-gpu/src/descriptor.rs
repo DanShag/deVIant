@@ -638,44 +638,77 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
-/// Makes dynamic slot `index` of the host heap behind the title heap at
-/// `heap`, if that heap still exists, the constant buffer view of `size`
-/// bytes of `buffer` at `gpu`.
+/// Batch writer holding `SHADER_HEAPS.read()` once across a slice of
+/// descriptor updates (`card_steps`), caching the last resolved `Heap` -> `HostHeap`.
 #[cfg(windows)]
-pub(crate) fn constant_slot(
-    heap: usize,
-    index: u32,
-    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    gpu: u64,
-    size: u32,
-) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.constant_at(index, buffer, gpu, size);
+pub(crate) struct SlotWriter<'a> {
+    heaps: std::sync::RwLockReadGuard<'a, Vec<(u64, u64, usize)>>,
+    last: std::cell::Cell<(usize, usize)>,
+}
+
+#[cfg(windows)]
+impl SlotWriter<'_> {
+    fn resolve(&self, heap: usize) -> Option<&host::HostHeap> {
+        let (last_heap, last_host) = self.last.get();
+        if last_heap == heap && heap != 0 {
+            return (last_host != 0).then(|| {
+                // SAFETY: `last_host` came from `self.heaps`-verified `Heap::host` under the same read guard.
+                unsafe { &*(last_host as *const host::HostHeap) }
+            });
+        }
+        let found = if self.heaps.iter().any(|&(_, _, h)| h == heap) {
+            // SAFETY: registered heaps are live while `SHADER_HEAPS.read()` is held.
+            unsafe { &*(heap as *const Heap) }.host.get().and_then(|h| h.as_ref())
+        } else {
+            None
+        };
+        let ptr = found.map_or(0, |h| std::ptr::from_ref::<host::HostHeap>(h) as usize);
+        self.last.set((heap, ptr));
+        found
+    }
+
+    /// Makes dynamic slot `index` of the host heap behind the title heap at
+    /// `heap`, if that heap still exists, the constant buffer view of `size`
+    /// bytes of `buffer` at `gpu`.
+    pub(crate) fn constant_slot(
+        &self,
+        heap: usize,
+        index: u32,
+        buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        gpu: u64,
+        size: u32,
+    ) {
+        if let Some(host) = self.resolve(heap) {
+            host.constant_at(index, buffer, gpu, size);
+        }
+    }
+
+    /// Makes dynamic slot `index` of the host heap behind the title heap at
+    /// `heap`, if that heap still exists, the raw SRV of `size` bytes of
+    /// `buffer` at `offset`.
+    pub(crate) fn raw_slot(
+        &self,
+        heap: usize,
+        index: u32,
+        buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        offset: u64,
+        size: u32,
+    ) {
+        if let Some(host) = self.resolve(heap) {
+            host.raw_at(index, buffer, offset, u64::from(size).max(4));
+        }
     }
 }
 
-/// Makes dynamic slot `index` of the host heap behind the title heap at
-/// `heap`, if that heap still exists, the raw SRV of `size` bytes of
-/// `buffer` at `offset`.
+/// Runs `f` with a [`SlotWriter`] holding `SHADER_HEAPS.read()` once for the
+/// duration of the batch.
 #[cfg(windows)]
-pub(crate) fn raw_slot(
-    heap: usize,
-    index: u32,
-    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    offset: u64,
-    size: u32,
-) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.raw_at(index, buffer, offset, u64::from(size).max(4));
-    }
+pub(crate) fn with_slot_writer<R>(f: impl FnOnce(&SlotWriter<'_>) -> R) -> R {
+    let writer = SlotWriter {
+        heaps: SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()),
+        last: std::cell::Cell::new((0, 0)),
+    };
+    f(&writer)
 }
 
 #[cfg(windows)]
