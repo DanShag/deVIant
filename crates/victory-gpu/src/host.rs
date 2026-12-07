@@ -2424,7 +2424,7 @@ struct Deferred {
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
-    texture_backs: Vec<crate::texback::Back>,
+    texture_backs: Vec<std::sync::Arc<crate::texback::Back>>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -3990,6 +3990,14 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    let tex_backs = list.deferred().texture_backs.clone();
+    if !tex_backs.is_empty() {
+        crate::texback::land_all(tex_backs);
+    }
+    read_backs_non_texture(list);
+}
+
+fn read_backs_non_texture(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     for args in &list.deferred().dispatch_args {
         args.log();
@@ -3997,11 +4005,6 @@ fn read_backs(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     for sample in &list.deferred().draw_samples {
         sample.save();
-    }
-    // Textures shaders wrote that the title reads on the CPU
-    // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
@@ -5065,8 +5068,18 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    let mut tex_backs = Vec::new();
                     for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                        let deferred = flight.lists[i].host().deferred();
+                        if !deferred.texture_backs.is_empty() {
+                            tex_backs.extend(deferred.texture_backs.iter().cloned());
+                        }
+                    }
+                    if !tex_backs.is_empty() {
+                        crate::texback::land_all(tex_backs);
+                    }
+                    for &i in &flight.order {
+                        read_backs_non_texture(flight.lists[i].host());
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
@@ -5556,8 +5569,18 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
+                        let mut tex_backs = Vec::new();
                         for &i in &flight.order {
-                            read_backs(flight.lists[i].host());
+                            let deferred = flight.lists[i].host().deferred();
+                            if !deferred.texture_backs.is_empty() {
+                                tex_backs.extend(deferred.texture_backs.iter().cloned());
+                            }
+                        }
+                        if !tex_backs.is_empty() {
+                            crate::texback::land_all(tex_backs);
+                        }
+                        for &i in &flight.order {
+                            read_backs_non_texture(flight.lists[i].host());
                         }
                         if let Some(card) = flight.card {
                             self.card_done(card);
@@ -5900,7 +5923,7 @@ impl Host {
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
-                texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
+                texture_back_ranges.extend(list.deferred().texture_backs.iter().map(|b| b.range()));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
@@ -8268,18 +8291,11 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 256;
         let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
-            #[cfg(feature = "diagnostics")]
-            let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            #[cfg(feature = "diagnostics")]
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-        }
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+        let pruned = prune_nothing_new(&mut spans);
+        #[cfg(feature = "diagnostics")]
+        FLUSHES[2].fetch_add(pruned as u64, Ordering::Relaxed);
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
@@ -8287,20 +8303,17 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Self::update(shadow, *from, *to);
-        });
+        if !spans.is_empty() || !due.is_empty() {
+            crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+                // The textures first: they are the longer pieces.
+                let Some(i) = i.checked_sub(due.len()) else {
+                    due[i].refresh();
+                    return;
+                };
+                let (shadow, from, to) = &spans[i];
+                Self::update(shadow, *from, *to);
+            });
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -8426,18 +8439,18 @@ impl Batch {
     fn flush_all(&mut self) {
         // Most of a flush's copies are as they were: they are told so here,
         // from what the submission's asking found, before anything is asked
-        // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
-        const FEW: usize = 256;
+        // and any thread woken.
         let light = crate::watch::light();
-        if light && self.refreshes.len() <= FEW {
+        if light {
             let started = std::time::Instant::now();
-            #[cfg(feature = "diagnostics")]
-            let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+            let pruned = prune_nothing_new(&mut self.refreshes);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            FLUSHES[2].fetch_add(pruned as u64, Ordering::Relaxed);
+            if self.refreshes.is_empty() {
+                return;
+            }
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
@@ -8466,11 +8479,6 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
                     Self::update(shadow, *from, *to);
                 });
             } else {
@@ -8492,6 +8500,45 @@ impl Batch {
             crate::watch::ask_ahead_done();
         }
     }
+}
+
+/// Drops spans known unchanged (`Shadow::nothing_new`) in parallel when large,
+/// before calling `watch::ask_ahead`.
+fn prune_nothing_new(
+    spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+) -> usize {
+    const FEW: usize = 256;
+    const CHUNK: usize = 64;
+    let total = spans.len();
+    if total <= FEW {
+        spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+        return total - spans.len();
+    }
+    let items = std::sync::Arc::new(std::mem::take(spans));
+    let keep = std::sync::Arc::new((0..total).map(|_| std::sync::atomic::AtomicBool::new(false)).collect::<Vec<_>>());
+    let items_w = items.clone();
+    let keep_w = keep.clone();
+    crate::shadow::wide_each(total.div_ceil(CHUNK), move |chunk| {
+        let start = chunk * CHUNK;
+        let end = (start + CHUNK).min(items_w.len());
+        for i in start..end {
+            let (shadow, from, to) = &items_w[i];
+            if !shadow.nothing_new(*from, *to - *from) {
+                keep_w[i].store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    let items = match std::sync::Arc::try_unwrap(items) {
+        Ok(vec) => vec,
+        Err(arc) => (*arc).clone(),
+    };
+    spans.reserve(total);
+    for (item, keep_flag) in items.into_iter().zip(keep.iter()) {
+        if keep_flag.load(Ordering::Relaxed) {
+            spans.push(item);
+        }
+    }
+    total - spans.len()
 }
 
 /// Copies title memory at submission. The ranges were checked against their

@@ -20,9 +20,10 @@
 //! before, as it would before the console's GPU has run.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use crate::object::This;
 
@@ -66,12 +67,20 @@ struct Ticket {
     valid: AtomicBool,
 }
 
-static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
+static TICKETS: RwLock<Vec<Weak<Ticket>>> = RwLock::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
+static STALE: AtomicU64 = AtomicU64::new(0);
+
+fn record_stale() {
+    let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+    if skipped.is_power_of_two() {
+        tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
+    }
+}
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
-    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Relaxed);
@@ -82,7 +91,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
-    TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
+    TICKETS.write().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
@@ -124,14 +133,93 @@ impl Target {
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
 }
 
+const POOL_MAX_BUFFERS: usize = 32;
+const POOL_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+struct PooledBuffer<R> {
+    device_raw: usize,
+    capacity: u64,
+    resource: R,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded; pooled entries are only returned
+// from `Drop for Back` after the owning list's GPU fence has completed.
+unsafe impl<R> Send for PooledBuffer<R> {}
+
+#[derive(Default)]
+struct BufferPool<R> {
+    entries: Vec<PooledBuffer<R>>,
+    bytes: u64,
+}
+
+impl<R> BufferPool<R> {
+    fn take(&mut self, device_raw: usize, needed: u64) -> Option<(R, u64)> {
+        let mut i = 0;
+        let mut best: Option<(usize, u64)> = None;
+        let max_cap = needed.saturating_mul(2);
+        while i < self.entries.len() {
+            if self.entries[i].device_raw != device_raw {
+                let removed = self.entries.swap_remove(i);
+                self.bytes = self.bytes.saturating_sub(removed.capacity);
+                continue;
+            }
+            let cap = self.entries[i].capacity;
+            if cap >= needed && cap <= max_cap && best.is_none_or(|(_, best_cap)| cap < best_cap) {
+                best = Some((i, cap));
+            }
+            i += 1;
+        }
+        let (idx, _) = best?;
+        let taken = self.entries.swap_remove(idx);
+        self.bytes = self.bytes.saturating_sub(taken.capacity);
+        Some((taken.resource, taken.capacity))
+    }
+
+    fn give(&mut self, device_raw: usize, capacity: u64, resource: R) {
+        if self.entries.len() < POOL_MAX_BUFFERS
+            && self.bytes.saturating_add(capacity) <= POOL_MAX_BYTES
+        {
+            self.bytes += capacity;
+            self.entries.push(PooledBuffer { device_raw, capacity, resource });
+        }
+    }
+}
+
+static READBACK_POOL: Mutex<BufferPool<ID3D12Resource>> =
+    Mutex::new(BufferPool { entries: Vec::new(), bytes: 0 });
+
+fn take_pooled_buffer(device_raw: usize, needed: u64) -> Option<(ID3D12Resource, u64)> {
+    READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(device_raw, needed)
+}
+
+fn return_pooled_buffer(device_raw: usize, capacity: u64, resource: ID3D12Resource) {
+    READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(device_raw, capacity, resource);
+}
+
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
-    buffer: ID3D12Resource,
+    buffer: Option<ID3D12Resource>,
+    buffer_capacity: u64,
+    device_raw: usize,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded, and `land_all` guarantees each
+// `Back` is mapped/unmapped by at most one worker after its list's fence runs.
+unsafe impl Send for Back {}
+// SAFETY: as above; shared references in `land_all` map disjoint `Back` items.
+unsafe impl Sync for Back {}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        if let Some(resource) = self.buffer.take() {
+            return_pooled_buffer(self.device_raw, self.buffer_capacity, resource);
+        }
+    }
 }
 
 impl Back {
@@ -141,7 +229,7 @@ impl Back {
 }
 
 /// Records a host copy from a texture already in COPY_SOURCE.
-pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
+pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Arc<Back>> {
     if !target.ticket.valid.load(Ordering::Acquire) {
         return None;
     }
@@ -177,7 +265,11 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let device_raw = host.device.as_raw() as usize;
+    let (buffer, buffer_capacity) = match take_pooled_buffer(device_raw, total) {
+        Some(pooled) => pooled,
+        None => (host.read_back_buffer(total)?, total),
+    };
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,20 +286,122 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Arc::new(Back {
+        buffer: Some(buffer),
+        buffer_capacity,
+        device_raw,
+        footprints,
+        rows,
+        mips,
+        layout: target.layout,
+        ticket: target.ticket,
+    }))
+}
+
+/// Drops invalid and subsumed earlier readbacks, then groups remaining items
+/// into connected components of overlapping `[at, end)` intervals.
+fn plan_land_groups<T>(
+    items: &[T],
+    range_of: impl Fn(&T) -> (usize, usize),
+    is_valid: impl Fn(&T) -> bool,
+) -> Vec<Vec<usize>> {
+    let valid: Vec<usize> = (0..items.len()).filter(|&i| is_valid(&items[i])).collect();
+    let mut kept = Vec::with_capacity(valid.len());
+    for (pos, &idx) in valid.iter().enumerate() {
+        let (a_at, a_end) = range_of(&items[idx]);
+        let covered_later = valid[pos + 1..].iter().any(|&later| {
+            let (b_at, b_end) = range_of(&items[later]);
+            b_at <= a_at && a_end <= b_end
+        });
+        if !covered_later {
+            kept.push(idx);
+        }
+    }
+    let mut groups: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    for idx in kept {
+        let (at, end) = range_of(&items[idx]);
+        let mut merged_pos: Option<usize> = None;
+        let mut i = 0;
+        while i < groups.len() {
+            let overlaps = at < groups[i].1
+                && groups[i].0 < end
+                && groups[i].2.iter().any(|&member| {
+                    let (m_at, m_end) = range_of(&items[member]);
+                    at < m_end && m_at < end
+                });
+            if overlaps {
+                if let Some(target) = merged_pos {
+                    let removed = groups.remove(i);
+                    groups[target].0 = groups[target].0.min(removed.0);
+                    groups[target].1 = groups[target].1.max(removed.1);
+                    groups[target].2.extend(removed.2);
+                    continue;
+                }
+                groups[i].0 = groups[i].0.min(at);
+                groups[i].1 = groups[i].1.max(end);
+                groups[i].2.push(idx);
+                merged_pos = Some(i);
+            }
+            i += 1;
+        }
+        if let Some(target) = merged_pos {
+            groups[target].2.sort_unstable();
+        } else {
+            groups.push((at, end, vec![idx]));
+        }
+    }
+    groups.into_iter().map(|(_, _, indices)| indices).collect()
+}
+
+/// Lands all texture readbacks, deduplicating covered ranges and running
+/// disjoint address ranges in parallel.
+pub(crate) fn land_all(backs: Vec<Arc<Back>>) {
+    if backs.is_empty() {
+        return;
+    }
+    if backs.len() == 1 {
+        land(&backs[0]);
+        return;
+    }
+    for back in &backs {
+        if !back.ticket.valid.load(Ordering::Acquire) {
+            record_stale();
+        }
+    }
+    let groups = plan_land_groups(
+        &backs,
+        |b| b.range(),
+        |b| b.ticket.valid.load(Ordering::Acquire),
+    );
+    if groups.is_empty() {
+        return;
+    }
+    if groups.len() == 1 {
+        for &idx in &groups[0] {
+            land(&backs[idx]);
+        }
+        return;
+    }
+    let backs = Arc::new(backs);
+    let groups = Arc::new(groups);
+    let n = groups.len();
+    crate::shadow::wide_each(n, move |g| {
+        for &idx in &groups[g] {
+            land(&backs[idx]);
+        }
+    });
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
-    static STALE: AtomicU64 = AtomicU64::new(0);
+    let Some(buffer) = back.buffer.as_ref() else {
+        return;
+    };
     let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
-        let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
-        if skipped.is_power_of_two() {
-            tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
-        }
+        record_stale();
         return;
     }
     let (at, end) = back.range();
@@ -220,7 +414,7 @@ pub(crate) fn land(back: &Back) {
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
-        if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+        if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
             return;
         }
     }
@@ -235,12 +429,12 @@ pub(crate) fn land(back: &Back) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.
-            unsafe { back.buffer.Unmap(0, None) };
+            unsafe { buffer.Unmap(0, None) };
             return;
         }
     }
     // SAFETY: mapped above.
-    unsafe { back.buffer.Unmap(0, None) };
+    unsafe { buffer.Unmap(0, None) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
@@ -269,5 +463,43 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn plan_land_groups_dedups_covered_and_separates_disjoint_ranges() {
+        let items = [
+            ((0x1000usize, 0x2000usize), true),  // 0: covered by 2 -> dropped
+            ((0x1200, 0x1800), true),            // 1: covered by 2 -> dropped
+            ((0x1000, 0x2000), true),            // 2: kept, overlaps 3
+            ((0x1800, 0x2800), true),            // 3: kept, same group as 2
+            ((0x4000, 0x5000), false),           // 4: invalid -> dropped
+            ((0x4000, 0x5000), true),            // 5: kept, separate group
+            ((0x6000, 0x7000), true),            // 6: bridges 5? no; wait: test transitive below
+        ];
+        let groups = plan_land_groups(&items[..6], |x| x.0, |x| x.1);
+        assert_eq!(groups, vec![vec![2, 3], vec![5]]);
+
+        // Transitive overlap: 0=[0x1000,0x1400], 1=[0x1800,0x1c00], 2=[0x1200,0x1a00]
+        let chain = [
+            ((0x1000usize, 0x1400usize), true),
+            ((0x1800, 0x1c00), true),
+            ((0x1200, 0x1a00), true),
+            ((0x3000, 0x3400), true),
+        ];
+        let chain_groups = plan_land_groups(&chain, |x| x.0, |x| x.1);
+        assert_eq!(chain_groups, vec![vec![0, 1, 2], vec![3]]);
+    }
+
+    #[test]
+    fn buffer_pool_evicts_foreign_devices_and_picks_best_fit() {
+        let mut pool = BufferPool::default();
+        pool.give(1, 4096, "small");
+        pool.give(1, 8192, "big");
+        pool.give(2, 4096, "other-device");
+        assert_eq!(pool.take(1, 3000), Some(("small", 4096)));
+        assert_eq!(pool.bytes, 8192);
+        assert_eq!(pool.take(1, 3000), None);
+        assert_eq!(pool.take(1, 5000), Some(("big", 8192)));
+        assert_eq!(pool.bytes, 0);
     }
 }
