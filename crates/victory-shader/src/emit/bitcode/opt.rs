@@ -36,6 +36,7 @@ use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
 };
+use super::super::shader::{ROOT_CBV_SPACE, SLOT_STRIDES, SLOT_TABLE_STRIDES};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -67,11 +68,15 @@ pub const WIDE: u32 = 64;
 /// `if (g)` branch with live-out phis at the join, rather than executing the
 /// block unconditionally with per-instruction `select`s (`lower.rs`).
 pub const GUARD_BR: u32 = 128;
+/// Deduplicates dominating `rawBufferLoad`/`bufferLoad` reads of host stride
+/// tables (`SLOT_STRIDES`, `SLOT_TABLE_STRIDES` in `ROOT_CBV_SPACE`, SRV
+/// class 0), strictly excluding `SLOT_MEMORY` and title buffers.
+pub const FIXED: u32 = 256;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE | GUARD_BR;
-/// The passes that run when nothing says which: all of them (`255`).
+/// The passes that run when nothing says which: all of them (`511`).
 pub const DEFAULT: u32 = ALL;
 
 /// What the instructions a module writes use, of the features a shader
@@ -234,7 +239,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -728,6 +733,49 @@ impl Module {
         }
     }
 
+    /// [`FIXED`]: whether `i` reads a host stride table (`SLOT_STRIDES` or
+    /// `SLOT_TABLE_STRIDES` SRV in `ROOT_CBV_SPACE`), strictly excluding
+    /// `SLOT_MEMORY` and title-writable buffers.
+    fn fixed_read(&self, i: u32) -> bool {
+        let call = |v: V, name: &str| -> Option<&[V]> {
+            let V::Inst(a) = v else { return None };
+            let Op::Call(f, args) = &self.insts[a as usize].op else {
+                return None;
+            };
+            (self.funcs[*f as usize].name == name).then_some(&args[..])
+        };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        if !(name.starts_with("rawBufferLoad") || name.starts_with("bufferLoad")) {
+            return false;
+        }
+        // The handle's binding: (first, last, space, class), class 0 an SRV.
+        let binding = || -> Option<bool> {
+            let annotated = call(*args.get(1)?, "dx.op.annotateHandle")?;
+            let made = call(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
+            let V::Const(bind) = *made.get(1)? else {
+                return None;
+            };
+            let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+                return None;
+            };
+            let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+                Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+                _ => None,
+            };
+            let tables = [SLOT_STRIDES, SLOT_TABLE_STRIDES].map(u64::from);
+            Some(
+                tables.contains(&field(0)?)
+                    && field(2)? == u64::from(ROOT_CBV_SPACE)
+                    && field(3)? == 0,
+            )
+        };
+        binding().unwrap_or(false)
+    }
+
     fn key(&self, i: u32) -> Option<Key> {
         let inst = &self.insts[i as usize];
         Some(match &inst.op {
@@ -900,10 +948,12 @@ impl Module {
                     continue;
                 }
                 let class = self.class(&effects, i);
-                if passes & REUSE != 0
-                    && class == Effect::Pure
-                    && let Some(key) = self.key(i)
-                {
+                let unchanging = match class {
+                    Effect::Pure => passes & REUSE != 0,
+                    Effect::Reads => passes & FIXED != 0 && self.fixed_read(i),
+                    _ => false,
+                };
+                if unchanging && let Some(key) = self.key(i) {
                     if let Some(&first) = known.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
@@ -2229,5 +2279,106 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    fn make_handle_for_binding(
+        m: &mut Module,
+        b: usize,
+        slot: u8,
+        space: u32,
+        class: u8,
+    ) -> V {
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1t = m.int(1);
+        let i8p = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let make_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        let ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        let make_fn = m.function("dx.op.createHandleFromBinding", make_ty, Some(Attr::ReadNone), false);
+        let ann_fn = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let r = m.i32(u32::from(slot));
+        let space_v = m.i32(space);
+        let class_v = m.i8(class);
+        let bind = m.aggregate(bind_ty, &[r, r, space_v, class_v]);
+        let op_make = m.i32(217);
+        let non_uniform = m.bool(false);
+        let raw = m.call(b, make_fn, vec![op_make, bind, r, non_uniform]);
+        let prop0 = m.i32(11);
+        let prop1 = m.i32(0);
+        let props = m.aggregate(props_ty, &[prop0, prop1]);
+        let op_ann = m.i32(216);
+        m.call(b, ann_fn, vec![op_ann, raw, props])
+    }
+
+    fn build_fixed_probe(passes: u32, slot: u8, space: u32, class: u8) -> (usize, usize) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let void = m.void();
+        let i8p = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let load_ty = m.func_ty(i32t, vec![i32t, handle_ty, i32t, i32t]);
+        let write_ty = m.func_ty(void, vec![i32t, i32t]);
+        let raw_load = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+        let buf_store = m.function("dx.op.bufferStore.i32", write_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let entry = m.new_block();
+        let child = m.new_block();
+        let h = make_handle_for_binding(&mut m, entry, slot, space, class);
+        let (op, idx, off) = (m.i32(139), m.i32(0), m.i32(4));
+        let a = m.call(entry, raw_load, vec![op, h, idx, off]);
+        m.call(entry, buf_store, vec![a, a]);
+        let b = m.call(entry, raw_load, vec![op, h, idx, off]);
+        m.call(entry, buf_store, vec![b, b]);
+        m.terminate(entry, Term::Br(child));
+        let c = m.call(child, raw_load, vec![op, h, idx, off]);
+        m.call(child, buf_store, vec![c, c]);
+        m.terminate(child, Term::Ret);
+        m.optimise(passes);
+        let count_loads = |blk: usize| {
+            m.blocks[blk]
+                .body
+                .iter()
+                .filter(|&&inst| matches!(m.insts[inst as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.i32"))
+                .count()
+        };
+        (count_loads(entry), count_loads(child))
+    }
+
+    #[test]
+    fn fixed_reuses_stride_table_loads_across_stores_and_blocks() {
+        for slot in [SLOT_STRIDES, SLOT_TABLE_STRIDES] {
+            assert_eq!(
+                build_fixed_probe(REUSE | LOADS, slot, ROOT_CBV_SPACE, 0),
+                (2, 1),
+                "without FIXED, stores and branches prevent merging slot {slot}"
+            );
+            assert_eq!(
+                build_fixed_probe(REUSE | LOADS | FIXED, slot, ROOT_CBV_SPACE, 0),
+                (1, 0),
+                "with FIXED, slot {slot} in ROOT_CBV_SPACE SRV merges across stores and blocks"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_never_merges_slot_memory_or_uav_reads() {
+        use crate::emit::shader::SLOT_MEMORY;
+        for (slot, space, class) in [
+            (SLOT_MEMORY, ROOT_CBV_SPACE, 0),
+            (SLOT_STRIDES, ROOT_CBV_SPACE, 1),
+            (SLOT_STRIDES, 0, 0),
+        ] {
+            assert_eq!(
+                build_fixed_probe(REUSE | LOADS | FIXED, slot, space, class),
+                (2, 1),
+                "FIXED must never merge (slot={slot}, space={space}, class={class})"
+            );
+        }
     }
 }
