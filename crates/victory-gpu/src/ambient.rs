@@ -34,6 +34,10 @@
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
+//!
+//! `VICTORY_AMBIENT_REFLECTION` and `VICTORY_AMBIENT_PARTICLES` similarly bound
+//! missed reflections / specular caustics and the `ptfx` sprite light atlas
+//! by a multiple of the surrounding light (`0`: off).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -55,6 +59,9 @@ pub(crate) enum Role {
     /// Bounds missed screen-space reflections by the visible/room light so
     /// interiors are not flooded with outdoor sky cyan without BVH.
     Reflection,
+    /// Bounds the particle light atlas (`ptfx_CS_lightAtlas*`) by the room's
+    /// slow average light so indoor dust motes do not receive un-occluded sky.
+    Particles,
 }
 
 /// The program's part in this, by its name in the container.
@@ -68,6 +75,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Air)
     } else if has(b"CS_ResolveScreenSpace") {
         Some(Role::Reflection)
+    } else if has(b"ptfx_CS_lightAtlas") {
+        Some(Role::Particles)
     } else {
         None
     }
@@ -77,12 +86,16 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
+pub(crate) const SPECULAR_PACKED: (u8, u32) = (1, 152);
+pub(crate) const SPECULAR: (u8, u32) = (1, 192);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where screen-space reflections are written (`CS_ResolveScreenSpace`).
 pub(crate) const REFLECTION: (u8, u32) = (1, 128);
+/// Where the particle light atlas is written (`ptfx_CS_lightAtlas*`, R9G9B9E5 as uint).
+pub(crate) const PARTICLE_LIGHT: (u8, u32) = (1, 104);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -133,6 +146,20 @@ fn reflection() -> f32 {
     })
 }
 
+/// The most the particle light atlas may carry, as a multiple of the slow room
+/// average light (`VICTORY_AMBIENT_PARTICLES=<multiple>`, `0`: off).
+fn particles() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| match std::env::var("VICTORY_AMBIENT_PARTICLES") {
+        Ok(set) => set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 0.0).unwrap_or(1.5),
+        Err(_) => 1.5,
+    })
+}
+
+pub(crate) fn particles_on() -> bool {
+    particles() > 0.0
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -149,7 +176,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 32
 #define CY 18
 #define CELLS (CX * CY)
@@ -159,6 +186,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float refl;
+    float particles;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -167,6 +195,19 @@ RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+float3 unpack(uint v) {
+    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
+}
+uint pack(float3 c) {
+    c = clamp(c, 0.0, 65408.0);
+    float top = max(c.r, max(c.g, c.b));
+    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
+    float scale = exp2(float(24 - e));
+    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
+    uint3 m = min(uint3(c * scale + 0.5), 511u);
+    return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -275,18 +316,6 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
-float3 unpack(uint v) {
-    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
-}
-uint pack(float3 c) {
-    c = clamp(c, 0.0, 65408.0);
-    float top = max(c.r, max(c.g, c.b));
-    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
-    float scale = exp2(float(24 - e));
-    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
-    uint3 m = min(uint3(c * scale + 0.5), 511u);
-    return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
-}
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -388,6 +417,61 @@ void clamp_reflection(uint3 at : SV_DispatchThreadID) {
     }
 }
 #endif
+
+#ifdef REFLECTION_PACKED
+RWTexture2D<uint> reflection_u32 : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void clamp_reflection_u32(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflection_u32.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    uint raw = reflection_u32[at.xy];
+    if (raw == 0u) return;
+    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+    uint at0 = (q.y * PX + q.x) * 3;
+    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float3 avg = cells[CELLS].rgb;
+    float room_luma = dot(avg, LUMA);
+    float seen_luma = dot(seen_there, LUMA);
+    float ref_luma = max(room_luma, seen_luma);
+    float3 room = seen_luma > room_luma ? seen_there : avg;
+    float cap = constant > 0.0 ? constant : max(ref_luma * refl, 1e-6);
+    float3 c = unpack(raw);
+    float has = dot(c, LUMA);
+    if (has > cap) {
+        float t = saturate((has - cap) / max(has, 1e-6));
+        float3 scaled = c * (cap / has);
+        float room_has = dot(room, LUMA);
+        float3 neutral = constant > 0.0 ? float3(1.0, 0.98, 0.94) * cap : (room_has > 1e-6 ? room * (cap / room_has) : 0.0);
+        reflection_u32[at.xy] = pack(lerp(scaled, neutral, t));
+    }
+}
+#endif
+
+#ifdef PARTICLES
+RWTexture2D<uint> particle_light : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void clamp_particles(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    particle_light.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    uint raw = particle_light[at.xy];
+    if (raw == 0u) return;
+    float3 avg = cells[CELLS].rgb;
+    float room_luma = dot(avg, LUMA);
+    float cap = constant > 0.0 ? constant : max(room_luma * particles, 1e-6);
+    float3 c = unpack(raw);
+    float has = dot(c, LUMA);
+    if (has > cap) {
+        float t = saturate((has - cap) / max(has, 1e-6));
+        float3 scaled = c * (cap / has);
+        float3 neutral = constant > 0.0 ? float3(1.0, 0.98, 0.94) * cap : (room_luma > 1e-6 ? avg * (cap / room_luma) : 0.0);
+        particle_light[at.xy] = pack(lerp(scaled, neutral, t));
+    }
+}
+#endif
 "#;
 
 /// Bytes of the cells' buffer and of the points'.
@@ -404,6 +488,8 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflection: ID3D12PipelineState,
+    reflection_u32: ID3D12PipelineState,
+    particles: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -436,6 +522,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflection = pipeline("REFLECTION", s!("clamp_reflection"))?;
+    let reflection_u32 = pipeline("REFLECTION_PACKED", s!("clamp_reflection_u32"))?;
+    let particles = pipeline("PARTICLES", s!("clamp_particles"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -446,6 +534,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflection,
+        reflection_u32,
+        particles,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -489,6 +579,9 @@ static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Optional specular/caustics outputs of [`Role::Resolve`]: `s1+152` (f42) and `s1+192` (f26).
+    pub(crate) specular_packed: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    pub(crate) specular: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
@@ -518,10 +611,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Reflection && reflection() == 0.0 {
         return false;
     }
+    if role == Role::Particles && particles() == 0.0 {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 8 {
+        if *said < 10 {
             *said += 1;
             tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
         }
@@ -530,7 +626,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 13];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -540,6 +636,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
     words[11] = reflection().to_bits();
+    words[12] = particles().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used the views, so their textures are in the states
@@ -547,7 +644,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l, None);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }
@@ -573,12 +670,28 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.reflection, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1, None);
                 list.clear_gpu_dirty();
             }
+            Role::Particles => {
+                run(&pass.particles, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1, None);
+                list.clear_gpu_dirty();
+            }
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 4, 5, 1, Some(&pass.cells));
                     run(&pass.gather, 10, 23, 1, Some(&pass.points));
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1, None);
+                let gx = views.size[0].div_ceil(8);
+                let gy = views.size[1].div_ceil(8);
+                run(&pass.raise, gx, gy, 1, None);
+                if reflection() > 0.0 {
+                    if let Some(specular_packed) = views.specular_packed {
+                        l.SetComputeRootDescriptorTable(2, specular_packed);
+                        run(&pass.reflection_u32, gx, gy, 1, None);
+                    }
+                    if let Some(specular) = views.specular {
+                        l.SetComputeRootDescriptorTable(2, specular);
+                        run(&pass.reflection, gx, gy, 1, None);
+                    }
+                }
                 list.clear_gpu_dirty();
             }
         }
@@ -606,6 +719,8 @@ mod tests {
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"sr_tracing:CS_ResolveScreenSpace_130d3d04"), Some(Role::Reflection));
+        assert_eq!(role(b"..ptfx_CS_lightAtlas_NonLocalLights_Sprite_7939318e_Wrapped.."), Some(Role::Particles));
+        assert_eq!(role(b"..ptfx_CS_lightAtlas_Sprite_7939318e_Wrapped.."), Some(Role::Particles));
         assert_eq!(role(b"CS_TemporalResolve"), None);
     }
 

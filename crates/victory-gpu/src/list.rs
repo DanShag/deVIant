@@ -162,7 +162,10 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
 
 #[cfg(windows)]
 fn flush_mesh(this: This) {
-    with_state(this, |list, state| state.flush_mesh_batch(list));
+    with_state(this, |list, state| {
+        state.flush_mesh_batch(list);
+        state.flush_ambient_particles(list);
+    });
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -1821,7 +1824,7 @@ mod state {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        with_state(this, |list, s| s.set_heaps_and_flush(list, items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         with_state(this, |_, s| s.set_table(true, slot, handle));
@@ -2476,6 +2479,7 @@ pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed
     }
     with_state(this, |list, state| {
         state.flush_mesh_batch(list);
+        state.flush_ambient_particles(list);
         // The title has ended a section of dependent work. This still
         // invalidates clamped indirect arguments when texture state
         // transitions provide ordering without a global UAV barrier.

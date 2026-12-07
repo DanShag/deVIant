@@ -492,6 +492,17 @@ pub(crate) struct State {
     /// Phase 1 `flush_mesh_batch` fast-bind and `root_srv_table` refresh dedup state
     /// (`VICTORY_MESH_EXPAND_FAST_BIND`).
     expand_fast: MeshExpandFastState,
+    /// Deferred particle light-atlas clamp (`ptfx_CS_lightAtlas*`) coalesced
+    /// across a burst of consecutive indirect dispatches into the same UAV.
+    pending_particles: Option<PendingParticles>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct PendingParticles {
+    heap: usize,
+    resource: usize,
+    image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
 }
 
 impl Drop for State {
@@ -526,6 +537,7 @@ impl State {
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
+        self.pending_particles = None;
     }
 
     /// Clears all draw state while retaining allocated `Vec`/`HashMap` capacities
@@ -574,6 +586,7 @@ impl State {
         self.recording = 0;
         self.heap_tables = Default::default();
         self.expand_fast.end_phase1();
+        self.pending_particles = None;
     }
 }
 
@@ -1250,6 +1263,19 @@ impl State {
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
+    }
+
+    pub(crate) fn set_heaps_and_flush(&mut self, list: &HostList, heaps: &[This]) {
+        let mut new_view = 0usize;
+        for &h in heaps {
+            if !h.is_null() && !crate::descriptor::heap(h).samplers() {
+                new_view = h as usize;
+            }
+        }
+        if new_view != self.heaps[0] {
+            self.flush_ambient_particles(list);
+        }
+        self.set_heaps(heaps);
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
@@ -3367,6 +3393,10 @@ impl State {
             return;
         }
         self.flush_mesh_batch(list);
+        let role = p.stages.first().and_then(|s| s.shader.ambient);
+        if role != Some(crate::ambient::Role::Particles) {
+            self.flush_ambient_particles(list);
+        }
         let upscale_role = crate::upscale::on()
             .then(|| p.stages.first().and_then(|s| s.shader.upscale))
             .flatten();
@@ -3441,11 +3471,66 @@ impl State {
         self.maybe_ambient(list, p);
     }
 
+    pub(crate) fn flush_ambient_particles(&mut self, list: &HostList) {
+        let Some(pending) = self.pending_particles.take() else {
+            return;
+        };
+        if !self.host_heaps_set || self.host_heaps[0] != pending.heap {
+            return;
+        }
+        if crate::ambient::after(list, crate::ambient::Role::Particles, &crate::ambient::Views {
+            image: pending.image,
+            specular_packed: None,
+            specular: None,
+            depth: None,
+            size: pending.size,
+            slices: 1,
+        }) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
+    }
+
     fn maybe_ambient(&mut self, list: &HostList, p: &HostPipeline) {
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
-            && self.ambient(list, p, role)
-        {
+        let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) else {
+            return;
+        };
+        if !crate::ambient::on() {
+            return;
+        }
+        if role == crate::ambient::Role::Particles {
+            if !crate::ambient::particles_on() {
+                return;
+            }
+            let Some((resource, of, image)) = p
+                .stages
+                .first()
+                .map(|s| s.translated())
+                .and_then(|t| {
+                    let heap = (self.heaps[0] != 0)
+                        .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+                        .flatten()?;
+                    self.bound_table_entry_with_resource(t, heap, ResourceType::Uav, crate::ambient::PARTICLE_LIGHT)
+                })
+            else {
+                return;
+            };
+            if of.Format.0 != 42 || of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+                return;
+            }
+            if self.pending_particles.is_some_and(|prev| (prev.heap, prev.resource) != (self.heaps[0], resource)) {
+                self.flush_ambient_particles(list);
+            }
+            self.pending_particles = Some(PendingParticles {
+                heap: self.heaps[0],
+                resource,
+                image,
+                size: [of.Width as u32, of.Height],
+            });
+            return;
+        }
+        if self.ambient(list, p, role) {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
@@ -3456,8 +3541,19 @@ impl State {
         t: &crate::pipeline::Translated,
         heap: &crate::descriptor::host::HostHeap,
         kind: ResourceType,
-        (slot, offset): (u8, u32),
+        slot_offset: (u8, u32),
     ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        self.bound_table_entry_with_resource(t, heap, kind, slot_offset)
+            .map(|(_, desc, gpu)| (desc, gpu))
+    }
+
+    fn bound_table_entry_with_resource(
+        &self,
+        t: &crate::pipeline::Translated,
+        heap: &crate::descriptor::host::HostHeap,
+        kind: ResourceType,
+        (slot, offset): (u8, u32),
+    ) -> Option<(usize, D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
         t.used.iter().find(|u| {
             u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
         })?;
@@ -3475,7 +3571,7 @@ impl State {
         let host = crate::resource::host_resource(resource as This)?;
         // SAFETY: a live resource.
         let desc = unsafe { host.GetDesc() };
-        Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+        Some((resource, desc, heap.gpu_handle((start + offset * 4) / 32)))
     }
 
     fn try_upscale_prepass(&self, list: &HostList, p: &HostPipeline) -> bool {
@@ -3601,7 +3697,9 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTION, Role, Views};
+        use crate::ambient::{
+            AIR, DEPTH, LIGHT, PARTICLE_LIGHT, RADIANCE, REFLECTION, Role, SPECULAR, SPECULAR_PACKED, Views,
+        };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3614,26 +3712,51 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Reflection => REFLECTION,
+            Role::Particles => PARTICLE_LIGHT,
         };
         let image = self.bound_table_entry(t, heap, ResourceType::Uav, at);
         let depth = match role {
             Role::Resolve => self.bound_table_entry(t, heap, ResourceType::Srv, DEPTH),
-            Role::Radiance | Role::Air | Role::Reflection => None,
+            Role::Radiance | Role::Air | Role::Reflection | Role::Particles => None,
         };
         let Some((of, image)) = image.filter(|_| role != Role::Resolve || depth.is_some()) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::Particles) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         let wrong_depth_size = depth.as_ref().is_some_and(|(seen, _)| (seen.Width, seen.Height) != (of.Width, of.Height));
         if of.Format.0 != format || wrong_depth_size || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
+        let specular_packed = (role == Role::Resolve)
+            .then(|| {
+                self.bound_table_entry(t, heap, ResourceType::Uav, SPECULAR_PACKED)
+                    .filter(|(d, _)| {
+                        d.Format.0 == 42
+                            && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && (d.Width, d.Height) == (of.Width, of.Height)
+                    })
+                    .map(|(_, h)| h)
+            })
+            .flatten();
+        let specular = (role == Role::Resolve)
+            .then(|| {
+                self.bound_table_entry(t, heap, ResourceType::Uav, SPECULAR)
+                    .filter(|(d, _)| {
+                        d.Format.0 == 26
+                            && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && (d.Width, d.Height) == (of.Width, of.Height)
+                    })
+                    .map(|(_, h)| h)
+            })
+            .flatten();
         crate::ambient::after(list, role, &Views {
             image,
+            specular_packed,
+            specular,
             depth: depth.map(|(_, handle)| handle),
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
@@ -3894,6 +4017,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        self.flush_ambient_particles(list);
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -4931,6 +5055,7 @@ impl State {
         first_instance: u32,
     ) {
         self.flush_mesh_batch(list);
+        self.flush_ambient_particles(list);
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -5042,6 +5167,7 @@ impl State {
         first_instance: u32,
     ) {
         self.flush_mesh_batch(list);
+        self.flush_ambient_particles(list);
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -5315,6 +5441,7 @@ impl State {
             return false;
         };
         if kind == MESH && let Some(mesh) = &p.mesh_draw {
+            self.flush_ambient_particles(list);
             if mesh_test() == 1 || !mesh_kept(self.pipeline) {
                 why("mesh draws are switched off");
                 return false;
@@ -5425,6 +5552,11 @@ impl State {
             return true;
         }
         self.flush_mesh_batch(list);
+        if kind != DISPATCH
+            || p.stages.first().and_then(|s| s.shader.ambient) != Some(crate::ambient::Role::Particles)
+        {
+            self.flush_ambient_particles(list);
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
@@ -7098,5 +7230,27 @@ mod record_hash_tests {
         f.end_phase1();
         assert!(!f.active);
         assert!(f.should_refresh(1, 0x1000));
+    }
+
+    #[test]
+    fn pending_particles_clears_on_recycle_and_tables_done() {
+        let mut s = super::State::default();
+        s.pending_particles = Some(super::PendingParticles {
+            heap: 0x1000,
+            resource: 0x2000,
+            image: super::D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0x3000 },
+            size: [1024, 1024],
+        });
+        s.tables_done();
+        assert!(s.pending_particles.is_none());
+
+        s.pending_particles = Some(super::PendingParticles {
+            heap: 0x1000,
+            resource: 0x2000,
+            image: super::D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0x3000 },
+            size: [1024, 1024],
+        });
+        s.recycle_clear();
+        assert!(s.pending_particles.is_none());
     }
 }
