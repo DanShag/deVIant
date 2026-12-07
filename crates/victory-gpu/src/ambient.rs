@@ -189,8 +189,9 @@ cbuffer Set : register(b0) {
     float particles;
 };
 Texture2D<float> depth : register(t0);
-// Cells: the light they send out (then, at CELLS, the slow mean), from
-// CELLS + 1 on where they are.
+// Cells: the light they send out (then, at CELLS, the slow mean; at
+// 2 * CELLS + 1, near-surface room mean + upper-half sky openness), from
+// CELLS + 1 to 2 * CELLS where they are.
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -239,10 +240,35 @@ void keep(uint3 at : SV_DispatchThreadID) {
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    float3 near_sum = 0;
+    float near_n = 0;
+    float sky_top = 0;
+    float valid_top = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float3 rgb = cells[i].rgb;
+        sum += rgb;
+        float4 pos = cells[CELLS + 1 + i];
+        if (pos.w > 0.0) {
+            if (pos.z < 40.0) {
+                near_sum += rgb;
+                near_n += 1.0;
+            }
+            if (i < CELLS / 2) {
+                valid_top += 1.0;
+                if (pos.z > 40.0) sky_top += 1.0;
+            }
+        }
+    }
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+
+    float3 near_now = near_n > 0.0 ? (near_sum / near_n) : now;
+    float open_now = valid_top > 0.0 ? (sky_top / valid_top) : 1.0;
+    float4 was_in = cells[2 * CELLS + 1];
+    float3 near_rgb = was.a > 0.0 ? lerp(was_in.rgb, near_now, follow) : near_now;
+    float open_val = was.a > 0.0 ? lerp(was_in.a, open_now, follow) : open_now;
+    cells[2 * CELLS + 1] = float4(near_rgb, open_val);
 }
 #endif
 
@@ -388,6 +414,54 @@ void raise(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#if defined(REFLECTION) || defined(REFLECTION_PACKED)
+float3 filter_reflection(uint2 xy, uint w, uint h, float3 c, inout bool changed) {
+    uint2 q = min(uint2((float2(xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+    uint at0 = (q.y * PX + q.x) * 3;
+    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float3 avg = cells[CELLS].rgb;
+    float4 room_in = cells[2 * CELLS + 1];
+    float indoor = 1.0 - smoothstep(0.12, 0.35, room_in.a);
+    float room_luma = dot(avg, LUMA);
+    float seen_luma = dot(seen_there, LUMA);
+    float3 near_avg = room_in.rgb;
+    float near_luma = dot(near_avg, LUMA);
+    float out_ref_luma = max(room_luma, seen_luma);
+    float in_ref_luma = min(near_luma, max(seen_luma, near_luma * 0.5));
+    float ref_luma = lerp(out_ref_luma, in_ref_luma, indoor);
+    float3 out_room = seen_luma > room_luma ? seen_there : avg;
+    float3 in_room = seen_luma < near_luma ? seen_there : near_avg;
+    float3 room = lerp(out_room, in_room, indoor);
+    float eff_refl = lerp(refl, min(refl, 0.25), indoor);
+    float cap = constant > 0.0 ? constant : max(ref_luma * eff_refl, 1e-6);
+
+    if (indoor > 0.0 && constant == 0.0) {
+        float rg = max(c.r, c.g);
+        float blue_excess = saturate((c.b - rg) / max(c.b, 1e-4));
+        float room_rg = max(near_avg.r, near_avg.g);
+        float room_blue = saturate((near_avg.b - room_rg) / max(near_avg.b, 1e-4));
+        float sky_tint = saturate((blue_excess - room_blue) * 3.0) * indoor;
+        if (sky_tint > 0.0) {
+            float has0 = dot(c, LUMA);
+            float near_has = max(near_luma, 1e-6);
+            float3 tinted = near_avg * (has0 / near_has);
+            c = lerp(c, tinted * 0.35, sky_tint);
+            changed = true;
+        }
+    }
+    float has = dot(c, LUMA);
+    if (has > cap) {
+        float t = max(saturate((has - cap) / max(has, 1e-6)), indoor * 0.85);
+        float3 scaled = c * (cap / has);
+        float room_has = dot(room, LUMA);
+        float3 neutral = constant > 0.0 ? float3(1.0, 0.98, 0.94) * cap : (room_has > 1e-6 ? room * (cap / room_has) : 0.0);
+        c = lerp(scaled, neutral, t);
+        changed = true;
+    }
+    return c;
+}
+#endif
+
 #ifdef REFLECTION
 RWTexture2D<float3> reflection_tex : register(u0);
 [RootSignature(RS)]
@@ -396,25 +470,11 @@ void clamp_reflection(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflection_tex.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
-    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-    uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    float3 avg = cells[CELLS].rgb;
-    float room_luma = dot(avg, LUMA);
-    float seen_luma = dot(seen_there, LUMA);
-    float ref_luma = max(room_luma, seen_luma);
-    float3 room = seen_luma > room_luma ? seen_there : avg;
-    float cap = constant > 0.0 ? constant : max(ref_luma * refl, 1e-6);
-    float3 c = reflection_tex[at.xy];
-    c = any(isnan(c)) || any(isinf(c)) ? 0.0 : max(c, 0.0);
-    float has = dot(c, LUMA);
-    if (has > cap) {
-        float t = saturate((has - cap) / max(has, 1e-6));
-        float3 scaled = c * (cap / has);
-        float room_has = dot(room, LUMA);
-        float3 neutral = room_has > 1e-6 ? room * (cap / room_has) : 0.0;
-        reflection_tex[at.xy] = lerp(scaled, neutral, t);
-    }
+    float3 orig = reflection_tex[at.xy];
+    bool changed = any(isnan(orig)) || any(isinf(orig)) || orig.r < 0.0 || orig.g < 0.0 || orig.b < 0.0;
+    float3 c = changed ? (any(isnan(orig)) || any(isinf(orig)) ? 0.0 : max(orig, 0.0)) : orig;
+    c = filter_reflection(at.xy, w, h, c, changed);
+    if (changed) reflection_tex[at.xy] = c;
 }
 #endif
 
@@ -428,24 +488,9 @@ void clamp_reflection_u32(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h) return;
     uint raw = reflection_u32[at.xy];
     if (raw == 0u) return;
-    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-    uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    float3 avg = cells[CELLS].rgb;
-    float room_luma = dot(avg, LUMA);
-    float seen_luma = dot(seen_there, LUMA);
-    float ref_luma = max(room_luma, seen_luma);
-    float3 room = seen_luma > room_luma ? seen_there : avg;
-    float cap = constant > 0.0 ? constant : max(ref_luma * refl, 1e-6);
-    float3 c = unpack(raw);
-    float has = dot(c, LUMA);
-    if (has > cap) {
-        float t = saturate((has - cap) / max(has, 1e-6));
-        float3 scaled = c * (cap / has);
-        float room_has = dot(room, LUMA);
-        float3 neutral = constant > 0.0 ? float3(1.0, 0.98, 0.94) * cap : (room_has > 1e-6 ? room * (cap / room_has) : 0.0);
-        reflection_u32[at.xy] = pack(lerp(scaled, neutral, t));
-    }
+    bool changed = false;
+    float3 c = filter_reflection(at.xy, w, h, unpack(raw), changed);
+    if (changed) reflection_u32[at.xy] = pack(c);
 }
 #endif
 
@@ -476,7 +521,7 @@ void clamp_particles(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 32 * 18;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 2) * 16;
 const POINT_BYTES: u64 = 80 * 45 * 64;
 
 struct Pass {
@@ -727,6 +772,7 @@ mod tests {
     /// The passes compile with the system's compiler and the host takes them.
     #[test]
     fn the_passes_build() {
+        assert_eq!(CELL_BYTES, (2 * CELLS + 2) * 16);
         let Some(host) = host() else {
             return;
         };
