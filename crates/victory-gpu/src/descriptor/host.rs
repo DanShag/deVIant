@@ -3022,23 +3022,24 @@ impl HostHeap {
         }
     }
 
+    /// Slot `index` now views `resource` (or nothing of the host's), returning
+    /// the replaced resource if it differed and needs deferred retirement.
+    fn keep_inner(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+        let slot = self.kept.get(index as usize)?;
+        use windows::core::Interface;
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        // The same again: nothing to retire.
+        if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            return None;
+        }
+        std::mem::replace(&mut *slot, resource)
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
-            return;
-        };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource)
-        };
         // A running submission may still read the old resource through
         // this slot.
-        if let Some(old) = old {
+        if let Some(old) = self.keep_inner(index, resource) {
             crate::host::retire_resource(old);
         }
     }
@@ -3053,7 +3054,28 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
+        if let Some(old) = self.raw_at_inner(index, buffer, offset, len) {
+            crate::host::retire_resource(old);
+        }
+    }
+
+    /// [`HostHeap::raw_at`] appending any displaced resource to `retired` for
+    /// batched retirement after the caller's lock is dropped.
+    pub(crate) fn raw_at_batched(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+        retired: &mut Vec<ID3D12Resource>,
+    ) {
+        if let Some(old) = self.raw_at_inner(index, buffer, offset, len) {
+            retired.push(old);
+        }
+    }
+
+    fn raw_at_inner(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> Option<ID3D12Resource> {
+        let host = host()?;
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -3077,7 +3099,7 @@ impl HostHeap {
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_inner(index, Some(buffer.clone()))
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3174,9 +3196,40 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        // SAFETY: `buffer` is a live D3D12 resource.
+        let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        if let Some(old) = self.constant_at_inner(index, buffer, buffer_gpu, gpu, size) {
+            crate::host::retire_resource(old);
+        }
+    }
+
+    /// [`HostHeap::constant_at`] using a caller-supplied `buffer_gpu` base and
+    /// appending any displaced resource to `retired` for batched retirement.
+    pub(crate) fn constant_at_batched(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        buffer_gpu: u64,
+        gpu: u64,
+        size: u32,
+        retired: &mut Vec<ID3D12Resource>,
+    ) {
+        if let Some(old) = self.constant_at_inner(index, buffer, buffer_gpu, gpu, size) {
+            retired.push(old);
+        }
+    }
+
+    fn constant_at_inner(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        buffer_gpu: u64,
+        gpu: u64,
+        size: u32,
+    ) -> Option<ID3D12Resource> {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
-        let Some(host) = host() else { return };
+        let host = host()?;
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
@@ -3190,8 +3243,7 @@ impl HostHeap {
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
-            // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            let first = (gpu - buffer_gpu) / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -3212,7 +3264,7 @@ impl HostHeap {
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_inner(index, holds.then(|| buffer.clone()))
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:

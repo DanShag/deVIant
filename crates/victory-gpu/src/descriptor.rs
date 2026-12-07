@@ -639,11 +639,13 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
 }
 
 /// Batch writer holding `SHADER_HEAPS.read()` once across a slice of
-/// descriptor updates (`card_steps`), caching the last resolved `Heap` -> `HostHeap`.
+/// descriptor updates (`card_steps`), caching the last resolved `Heap` -> `HostHeap`
+/// and batching displaced slot resources until `SHADER_HEAPS.read()` is released.
 #[cfg(windows)]
 pub(crate) struct SlotWriter<'a> {
     heaps: std::sync::RwLockReadGuard<'a, Vec<(u64, u64, usize)>>,
     last: std::cell::Cell<(usize, usize)>,
+    retired: std::cell::RefCell<Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>>,
 }
 
 #[cfg(windows)]
@@ -669,17 +671,18 @@ impl SlotWriter<'_> {
 
     /// Makes dynamic slot `index` of the host heap behind the title heap at
     /// `heap`, if that heap still exists, the constant buffer view of `size`
-    /// bytes of `buffer` at `gpu`.
+    /// bytes of `buffer` (whose GPU base is `buffer_gpu`) at `gpu`.
     pub(crate) fn constant_slot(
         &self,
         heap: usize,
         index: u32,
         buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        buffer_gpu: u64,
         gpu: u64,
         size: u32,
     ) {
         if let Some(host) = self.resolve(heap) {
-            host.constant_at(index, buffer, gpu, size);
+            host.constant_at_batched(index, buffer, buffer_gpu, gpu, size, &mut self.retired.borrow_mut());
         }
     }
 
@@ -695,20 +698,26 @@ impl SlotWriter<'_> {
         size: u32,
     ) {
         if let Some(host) = self.resolve(heap) {
-            host.raw_at(index, buffer, offset, u64::from(size).max(4));
+            host.raw_at_batched(index, buffer, offset, u64::from(size).max(4), &mut self.retired.borrow_mut());
         }
     }
 }
 
 /// Runs `f` with a [`SlotWriter`] holding `SHADER_HEAPS.read()` once for the
-/// duration of the batch.
+/// duration of the batch, then retires displaced resources after dropping the
+/// heap lock.
 #[cfg(windows)]
 pub(crate) fn with_slot_writer<R>(f: impl FnOnce(&SlotWriter<'_>) -> R) -> R {
     let writer = SlotWriter {
         heaps: SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()),
         last: std::cell::Cell::new((0, 0)),
+        retired: std::cell::RefCell::new(Vec::new()),
     };
-    f(&writer)
+    let out = f(&writer);
+    let retired = writer.retired.into_inner();
+    drop(writer.heaps);
+    crate::host::retire_resources(retired);
+    out
 }
 
 #[cfg(windows)]

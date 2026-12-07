@@ -5848,14 +5848,14 @@ fn mesh_expand_group_on() -> bool {
 }
 
 /// Conservative per-draw group estimate used when reserving packed expansion
-/// scratch waves (`VICTORY_MESH_PACKED_EST`, default `48`).
+/// scratch waves (`VICTORY_MESH_PACKED_EST`, default `16`).
 fn mesh_packed_est_groups() -> u64 {
     static EST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *EST.get_or_init(|| {
         std::env::var("VICTORY_MESH_PACKED_EST")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(48)
+            .unwrap_or(16)
             .clamp(1, 4096)
     })
 }

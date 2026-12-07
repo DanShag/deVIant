@@ -507,6 +507,24 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
+/// [`retire_resource`] for a batch gathered under another lock (such as `SlotWriter`).
+pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
+    if objects.is_empty() {
+        return;
+    }
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(objects.len() as u64, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(objects.len() as u64, Ordering::Relaxed);
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    retired.reserve(objects.len());
+    retired.extend(objects.into_iter().map(|o| (started, Retired::Resource(o))));
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
@@ -2111,6 +2129,71 @@ impl Drop for BatchArgs {
     }
 }
 
+/// Non-blocking ring allocator over dwords in [`CardWork::differs`].
+/// Slices are reserved in `Host::card_before` before the compare shader writes
+/// them, read after the submission's fence completes, and released in
+/// `Host::card_done`.
+struct DiffersRing {
+    cap: u32,
+    tail: u32,
+    active: Vec<(u32, u32)>,
+}
+
+impl DiffersRing {
+    fn new(cap: u32) -> Self {
+        Self { cap, tail: 0, active: Vec::new() }
+    }
+
+    fn overlaps(&self, start: u32, end: u32) -> bool {
+        self.active.iter().any(|&(s, e)| s < end && start < e)
+    }
+
+    fn alloc(&mut self, need: u32) -> Option<u32> {
+        if need == 0 {
+            return Some(self.tail);
+        }
+        if need > self.cap {
+            return None;
+        }
+        if let Some(end) = self.tail.checked_add(need)
+            && end <= self.cap
+            && !self.overlaps(self.tail, end)
+        {
+            let start = self.tail;
+            self.active.push((start, end));
+            self.tail = if end == self.cap { 0 } else { end };
+            return Some(start);
+        }
+        if !self.overlaps(0, need) {
+            self.active.push((0, need));
+            self.tail = if need == self.cap { 0 } else { need };
+            return Some(0);
+        }
+        None
+    }
+
+    fn free(&mut self, span: (u32, u32)) {
+        if let Some(pos) = self.active.iter().position(|&s| s == span) {
+            self.active.swap_remove(pos);
+        }
+        if self.active.is_empty() {
+            self.tail = 0;
+        }
+    }
+
+    fn is_low(&self) -> bool {
+        let at_tail = self
+            .active
+            .iter()
+            .filter(|&&(_, e)| e > self.tail)
+            .map(|&(s, _)| s.saturating_sub(self.tail))
+            .min()
+            .unwrap_or(self.cap - self.tail);
+        let at_zero = self.active.iter().map(|&(s, _)| s).min().unwrap_or(self.cap);
+        at_tail.max(at_zero) < self.cap / 4
+    }
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -2131,11 +2214,9 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
-    /// The dwords of `differs` taken by plans whose results were not read
-    /// yet.
-    taken: u32,
-    /// Plans made and not done with (`Host::card_done`).
-    out: u32,
+    /// Tracks active slices of `differs` held by in-flight plans until
+    /// `Host::card_done` frees them.
+    ring: DiffersRing,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and persistent mappings, used only
@@ -2332,6 +2413,8 @@ struct CardPlan {
     ranges: Vec<CardRange>,
     /// The compare, run after the submission's lists.
     check: Option<ID3D12CommandList>,
+    /// Slice reserved in [`CardWork::differs`] for the duration of this plan.
+    differs_span: Option<(u32, u32)>,
     /// The copies whose card side was brought up to date, alive until the
     /// submission has run.
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
@@ -4337,9 +4420,9 @@ impl Host {
             name(&p.1, || label.into());
             Ok(p)
         };
-        // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission.
-        const RESULTS: u64 = 1 << 20;
+        // 4 MiB of results in host shared RAM: 1,048,576 piece dwords, avoiding
+        // pipeline stalls when relay flights stay in flight.
+        const RESULTS: u64 = 4 << 20;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
@@ -4365,8 +4448,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
-                taken: 0,
-                out: 0,
+                ring: DiffersRing::new((RESULTS / 4) as u32),
             })
         }
     }
@@ -4542,15 +4624,17 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
+            differs_span: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
         };
-        // Each byte once, as the copy-back joins the declared ranges. The
-        // results go behind those of plans still in the air.
-        let mut at = work.taken;
+        // Gather candidate declared and looked ranges and compute total compare dwords.
+        let mut total_pieces = 0u32;
+        let mut overflowed = false;
+        let mut decl_entries = Vec::new();
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -4566,38 +4650,69 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
-                plan.ranges.push(CardRange {
-                    shadow: shadow.clone(),
-                    declared: (from, to),
-                    span,
-                    at,
-                    compared,
-                    picked: false,
-                });
-                if compared {
-                    at += span.pieces;
+                if twin {
+                    match total_pieces.checked_add(span.pieces) {
+                        Some(next) => total_pieces = next,
+                        None => overflowed = true,
+                    }
                 }
+                decl_entries.push((shadow.clone(), (from, to), span, twin));
             }
         }
+        let mut looked_entries = Vec::new();
         for (shadow, from, len) in looked {
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
-            if let Some(span) = shadow.card_span(*from, from + len)
-                && twin
-                && u64::from(at + span.pieces) * 4 <= work.differs.2
-            {
+            if twin && let Some(span) = shadow.card_span(*from, from + len) {
+                match total_pieces.checked_add(span.pieces) {
+                    Some(next) => total_pieces = next,
+                    None => overflowed = true,
+                }
+                looked_entries.push((shadow.clone(), (*from, from + len), span));
+            }
+        }
+        let base = if overflowed {
+            None
+        } else if total_pieces > 0 {
+            work.ring.alloc(total_pieces)
+        } else {
+            Some(0)
+        };
+        let mut offset = 0u32;
+        for (shadow, declared_range, span, twin) in decl_entries {
+            let compared = twin && base.is_some();
+            let at = if compared {
+                let pos = base.unwrap() + offset;
+                offset += span.pieces;
+                pos
+            } else {
+                0
+            };
+            plan.ranges.push(CardRange {
+                shadow,
+                declared: declared_range,
+                span,
+                at,
+                compared,
+                picked: false,
+            });
+        }
+        if let Some(base) = base {
+            for (shadow, declared_range, span) in looked_entries {
+                let at = base + offset;
+                offset += span.pieces;
                 plan.ranges.push(CardRange {
-                    shadow: shadow.clone(),
-                    declared: (*from, from + len),
+                    shadow,
+                    declared: declared_range,
                     span,
                     at,
                     compared: true,
                     picked: true,
                 });
-                at += span.pieces;
+            }
+            if total_pieces > 0 {
+                plan.differs_span = Some((base, base + total_pieces));
             }
         }
-        work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
             let Some(check) = work.check.pop().or_else(|| {
                 let p = self.make_prelude()?;
@@ -4648,25 +4763,22 @@ impl Host {
             }
             plan.lists.push((true, check));
         }
-        work.out += 1;
         Some(plan)
     }
 
-    /// With [`relay`]: whether the compare's result area is half taken by
-    /// plans in the air. It starts from the beginning only when no plan is
-    /// out, so the caller lets the flights land first.
+    /// With [`relay`]: whether the compare's result area has less than a quarter
+    /// of its capacity left as a contiguous free window, so the caller lets the
+    /// flights land first.
     fn card_results_low(&self) -> bool {
         CARD_WORK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
+            .is_some_and(|work| work.ring.is_low())
     }
 
     /// The plan's submission has run and its results were read
-    /// ([`Host::card_back`]): its lists are free for the next plan. Called
-    /// when nothing of ours is on the card, so the compare's results start
-    /// from the beginning again.
+    /// ([`Host::card_back`]): its lists and `differs` slice are free for future plans.
     fn card_done(&self, plan: CardPlan) {
         if let Some(looks) = plan.looks {
             looks.read();
@@ -4681,11 +4793,8 @@ impl Host {
         for (check, list) in plan.lists {
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
-        work.out = work.out.saturating_sub(1);
-        // With the relay other plans may be on the card, their results
-        // not read yet: the area starts again only when none is out.
-        if !relay() || work.out == 0 {
-            work.taken = 0;
+        if let Some(span) = plan.differs_span {
+            work.ring.free(span);
         }
     }
 
@@ -11073,6 +11182,55 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         let last_slot_start = u64::from((super::BATCHES * JOBS - 1) * SLOT);
         let draw_end = last_slot_start + MESH_PACKED_DRAW_OFFSET + u64::from(SLOT);
         assert!(draw_end <= super::batch_args_buffer_bytes());
+    }
+
+    #[test]
+    fn differs_ring_wraps_without_low_when_oldest_frees() {
+        let mut ring = super::DiffersRing::new(1000);
+        assert!(!ring.is_low());
+        let mut active = std::collections::VecDeque::new();
+        for _ in 0..500 {
+            let at = ring.alloc(150).expect("steady-state 150-dword slices fit");
+            active.push_back((at, at + 150));
+            assert!(!ring.is_low());
+            if active.len() == 3 {
+                let oldest = active.pop_front().unwrap();
+                ring.free(oldest);
+            }
+        }
+        while let Some(span) = active.pop_front() {
+            ring.free(span);
+        }
+        assert_eq!(ring.alloc(1000), Some(0));
+        assert!(ring.is_low());
+    }
+
+    #[test]
+    fn differs_ring_handles_out_of_order_and_wrap_blocking() {
+        let mut ring = super::DiffersRing::new(100);
+        let a = ring.alloc(40).unwrap(); // [0, 40)
+        let b = ring.alloc(40).unwrap(); // [40, 80)
+        assert_eq!((a, b), (0, 40));
+        // Wrap is blocked because [0, 40) is still active, and tail has only 20.
+        assert_eq!(ring.alloc(30), None);
+        assert!(ring.is_low()); // at_tail=20 < 25, at_zero=0 < 25
+        // Out-of-order release of [40, 80) frees middle, while tail remains at 80.
+        ring.free((b, b + 40));
+        assert!(ring.is_low());
+        assert_eq!(ring.alloc(20), Some(80));
+        // Releasing [0, 40) opens 80 slots at 0 so wrap works and is_low() clears.
+        ring.free((a, a + 40));
+        assert!(!ring.is_low());
+        assert_eq!(ring.alloc(30), Some(0)); // wraps to 0
+        ring.free((80, 100));
+        ring.free((0, 30));
+        assert!(!ring.is_low());
+        assert_eq!(ring.alloc(100), Some(0));
+    }
+
+    #[test]
+    fn retire_resources_empty_is_noop() {
+        super::retire_resources(Vec::new());
     }
 }
 
