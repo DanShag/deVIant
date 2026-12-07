@@ -460,6 +460,7 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+        trim_spare_uploads();
     }
     let vram = host().and_then(|h| h.video_memory());
     crate::residency::refresh_vram(vram);
@@ -1963,8 +1964,20 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// The same with [`keep_freed`] on hosts with <= 32 GiB RAM when not under memory pressure.
+const SPARE_LIMITED: u64 = 256 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
+
+fn spare_chunk_limit(keep_freed: bool, limited_ram: bool, pressured: bool) -> u64 {
+    if pressured || !keep_freed {
+        SPARE_MOST
+    } else if limited_ram {
+        SPARE_LIMITED
+    } else {
+        SPARE_KEPT
+    }
+}
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -2045,11 +2058,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
-                };
+                let limit = spare_chunk_limit(
+                    keep_freed(),
+                    crate::residency::limited_host_ram(),
+                    crate::residency::pressured(),
+                );
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -2087,6 +2100,66 @@ fn trim_spare_chunks() {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    drop(freed);
+}
+
+const UPLOAD_POOL_MAX: u64 = 16 << 20;
+const SPARE_UPLOAD_MOST: u64 = 64 << 20;
+static SPARE_UPLOADS: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+fn upload_pool_size(size: u64) -> Option<u64> {
+    (size > 0 && size <= UPLOAD_POOL_MAX).then(|| size.max(4096).next_power_of_two())
+}
+
+fn take_upload(host: &Host, size: u64) -> Option<Chunk> {
+    if let Some(chunk) = SPARE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).take(size) {
+        return Some(chunk);
+    }
+    // With [`card_steps`] the card may be the one that fills it.
+    let (buffer, data) = if card_steps::stage() > 1 {
+        host.shared_buffer(size)?
+    } else {
+        host.upload_buffer(size)?
+    };
+    name(&buffer, || format!("list upload {size:#x}"));
+    Some(Chunk {
+        buffer,
+        data: data as usize,
+    })
+}
+
+fn give_uploads(chunks: Vec<(Chunk, u64)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, size) in chunks {
+            let back = if scratch_pool() && !crate::residency::pressured() {
+                spare.give(chunk, size, SPARE_UPLOAD_MOST)
+            } else {
+                Some(chunk)
+            };
+            if let Some(chunk) = back {
+                freed.push(chunk);
+            }
+        }
+    }
+    // Freed outside the lock.
+    drop(freed);
+}
+
+/// Drops spare upload buffers kept idle when host memory is pressured.
+fn trim_spare_uploads() {
+    let freed: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.kept.is_empty() {
+            return;
+        }
+        spare.bytes = 0;
+        std::mem::take(&mut spare.kept)
+    };
     drop(freed);
 }
 
@@ -2469,7 +2542,9 @@ struct Deferred {
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
-    /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
+    /// Pooled mapped upload buffers kept until this list is reset.
+    pooled_uploads: Vec<(Chunk, u64)>,
+    /// The bytes of `uploads` and `pooled_uploads` (counted in [`ALIVE`] while held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
@@ -2540,8 +2615,10 @@ impl Deferred {
 impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        let pooled = std::mem::take(&mut self.pooled_uploads);
+        ALIVE[6].fetch_sub((self.uploads.len() + pooled.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        give_uploads(pooled);
     }
 }
 
@@ -7303,9 +7380,19 @@ impl HostList {
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if scratch_pool()
+            && let Some(alloc) = upload_pool_size(size)
+        {
+            let chunk = take_upload(host, alloc)?;
+            let (buffer, data) = (chunk.buffer.clone(), chunk.data as *mut u8);
+            let mut deferred = self.deferred();
+            ALIVE[6].fetch_add(1, Ordering::Relaxed);
+            ALIVE[7].fetch_add(alloc, Ordering::Relaxed);
+            deferred.upload_bytes += alloc;
+            deferred.pooled_uploads.push((chunk, alloc));
+            return Some((buffer, data));
+        }
         // With [`card_steps`] the card may be the one that fills it.
         let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
         name(&buffer, || format!("list upload {size:#x}"));
@@ -11231,6 +11318,38 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     #[test]
     fn retire_resources_empty_is_noop() {
         super::retire_resources(Vec::new());
+    }
+
+    #[test]
+    fn spare_chunk_limit_respects_ram_and_pressure() {
+        assert_eq!(super::spare_chunk_limit(true, false, false), super::SPARE_KEPT);
+        assert_eq!(super::spare_chunk_limit(true, true, false), super::SPARE_LIMITED);
+        assert_eq!(super::spare_chunk_limit(true, true, true), super::SPARE_MOST);
+        assert_eq!(super::spare_chunk_limit(true, false, true), super::SPARE_MOST);
+        assert_eq!(super::spare_chunk_limit(false, false, false), super::SPARE_MOST);
+        assert_eq!(super::spare_chunk_limit(false, true, false), super::SPARE_MOST);
+    }
+
+    #[test]
+    fn upload_pool_size_rounds_and_bounds() {
+        assert_eq!(super::upload_pool_size(0), None);
+        assert_eq!(super::upload_pool_size(1), Some(4096));
+        assert_eq!(super::upload_pool_size(4096), Some(4096));
+        assert_eq!(super::upload_pool_size(4097), Some(8192));
+        assert_eq!(super::upload_pool_size(super::UPLOAD_POOL_MAX), Some(super::UPLOAD_POOL_MAX));
+        assert_eq!(super::upload_pool_size(super::UPLOAD_POOL_MAX + 1), None);
+    }
+
+    #[test]
+    fn spare_pool_reuses_lifo_and_enforces_cap() {
+        let mut spare = super::Spare::new();
+        assert!(spare.give(1u32, 4096, 8192).is_none());
+        assert!(spare.give(2u32, 4096, 8192).is_none());
+        // Exceeding cap returns the item instead of storing it.
+        assert_eq!(spare.give(3u32, 4096, 8192), Some(3));
+        assert_eq!(spare.take(4096), Some(2));
+        assert_eq!(spare.take(4096), Some(1));
+        assert_eq!(spare.take(4096), None);
     }
 }
 
