@@ -1093,13 +1093,12 @@ fn host_static_sampler_filter(filter: u32, keep_point_mip: bool) -> u32 {
 fn dedup_static_sampler_max_lod(samplers: &mut [D3D12_STATIC_SAMPLER_DESC]) {
     let key = |s: &D3D12_STATIC_SAMPLER_DESC| {
         (
-            s.Filter.0,
+            s.Filter.0 & 0x7f,
             s.AddressU.0,
             s.AddressV.0,
             s.AddressW.0,
             s.MipLODBias.to_bits(),
             s.MaxAnisotropy,
-            s.ComparisonFunc.0,
             s.BorderColor.0,
             s.MinLOD.to_bits(),
             s.MaxLOD.to_bits(),
@@ -2058,11 +2057,13 @@ mod tests {
             ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             ..Default::default()
         };
+        let mut cmp_samp = samp(3, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR, 12.0);
+        cmp_samp.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
         let mut high = [
             samp(0, D3D12_FILTER_MIN_MAG_MIP_POINT, 12.0),
             samp(1, D3D12_FILTER_MIN_MAG_MIP_LINEAR, 12.0),
             samp(2, D3D12_FILTER_MIN_MAG_MIP_LINEAR, 12.0),
-            samp(3, D3D12_FILTER_MIN_MAG_MIP_LINEAR, 12.0),
+            cmp_samp,
         ];
         dedup_static_sampler_max_lod(&mut high);
         assert_eq!(high[0].MaxLOD, 12.0);

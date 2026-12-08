@@ -716,8 +716,8 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
         ),
         19..=22 => (8, Box::new(move |b| [f32::from_bits(u32_at(b, 0)); 3])),
         44..=47 => (4, Box::new(move |b| [(u32_at(b, 0) & 0xff_ffff) as f32; 3])),
-        53..=54 => (2, Box::new(move |b| [half(u16_at(b, 0)); 3])),
-        55..=59 => (2, Box::new(move |b| [f32::from(u16_at(b, 0)); 3])),
+        54 => (2, Box::new(move |b| [half(u16_at(b, 0)); 3])),
+        53 | 55..=59 => (2, Box::new(move |b| [f32::from(u16_at(b, 0)); 3])),
         60..=65 => (1, Box::new(move |b| [f32::from(b[0]); 3])),
         _ => return None,
     };
@@ -1034,6 +1034,15 @@ mod tests {
         assert_eq!(
             super::to_rgba(42, 1, 1, 4, &word),
             Some(vec![255, (0.25f32.cbrt() * 255.0) as u8, 0, 255])
+        );
+    }
+
+    #[test]
+    fn r16_typeless_depth_target_decodes_as_unorm16() {
+        let row = [0x00, 0x00, 0x00, 0x40, 0x00, 0x80];
+        assert_eq!(
+            super::to_rgba(53, 3, 1, 6, &row),
+            Some(vec![0, 0, 0, 255, 127, 127, 127, 255, 255, 255, 255, 255])
         );
     }
 }
