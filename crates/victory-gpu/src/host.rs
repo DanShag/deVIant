@@ -894,8 +894,10 @@ pub(crate) fn host() -> Option<&'static Host> {
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
-        // The debug layer only in builds with diagnostics.
-        let debug = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
+        // The debug layer on demand in any build: it names the failing
+        // command in the log at release speed (used for the release-only
+        // "command list did not close" bug, masked in the diag profile).
+        let debug = crate::switch::on("VICTORY_D3D12_DEBUG");
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -954,7 +956,9 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+
         check_shader_model_support(&device);
+
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -979,7 +983,9 @@ fn create() -> windows::core::Result<Host> {
         }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
+
         let waves = crate::capabilities::waves(&device);
+
         if let Some((min, max)) = waves {
             tracing::info!(min, max, "host wave lanes");
             victory_shader::emit::set_host_max_wave(max);
@@ -988,12 +994,14 @@ fn create() -> windows::core::Result<Host> {
             victory_shader::emit::set_host_nvidia(vendor == Some(0x10de));
         }
         let barycentrics = crate::capabilities::barycentrics(&device).unwrap_or(false);
+
         // The diagnostics switch leaves the original path available for
         // comparing the same scene and settings on one adapter.
         let triangle_inputs = !barycentrics
             && !(cfg!(feature = "diagnostics")
                 && std::env::var_os("VICTORY_TRIANGLE_INPUTS").is_some_and(|v| v == "0"));
         tracing::info!(barycentrics, triangle_inputs, "host barycentrics support");
+
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -1001,6 +1009,7 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         })?;
+
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
