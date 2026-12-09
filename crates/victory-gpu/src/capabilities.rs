@@ -133,10 +133,44 @@ impl Hardware {
     }
 }
 
+/// Activate the Agility runtime (D3D12Core.dll) if it sits in `D3D12\`
+/// beside the program. Windows 10's own runtime caps the reported shader
+/// model at 6.5; with the SDK configuration set the process loads the
+/// newer one and root-signature flags 0xc00 work as designed.
+fn activate_agility_runtime() {
+    use windows::Win32::Graphics::Direct3D12::{CLSID_D3D12SDKConfiguration, D3D12GetInterface, ID3D12SDKConfiguration};
+    if std::path::Path::new(".\\D3D12\\D3D12Core.dll").try_exists().ok() != Some(true) {
+        return;
+    }
+    unsafe {
+        let mut config: Option<ID3D12SDKConfiguration> = None;
+        if D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config).is_ok() {
+            if let Some(config) = config {
+                // 620: the version the shipped D3D12Core.dll was built for.
+                match config.SetSDKVersion(620, windows::core::s!(".\\D3D12\\")) {
+                    Ok(()) => tracing::info!("agility runtime: SDK version 620 set (D3D12\\ beside the program)"),
+                    Err(err) => tracing::warn!("agility runtime: SDK configuration refused: {err}"),
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn default_device() -> Result<ID3D12Device> {
+    // Agility activation relies on the exported D3D12SDKVersion symbol
+    // (see apps/build-version.rs): the system d3d12.dll reads it at the
+    // first device creation and loads D3D12\D3D12Core.dll. Calling
+    // D3D12GetInterface for the SDK configuration here instead crashed
+    // the system runtime on Windows 10 19045 (run 5/6, call to null).
     let mut device = None;
-    // SAFETY: the output is a valid, initialized COM out-parameter.
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)? };
+    // The explicit hardware adapter: with the Agility runtime active, a
+    // null-adapter creation crashed inside d3d12.dll on Windows 10 19045
+    // (run 7). The first enumerated adapter is the hardware one here.
+    unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?;
+        let adapter = factory.EnumAdapters1(0)?;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+    }
     device.ok_or_else(windows::core::Error::empty)
 }
 

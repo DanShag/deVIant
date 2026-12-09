@@ -3,6 +3,30 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+/// Agility SDK opt-in (as in larp's `agility.rs`): d3d12.dll reads the two
+/// data exports of the program, `D3D12SDKVersion` and `D3D12SDKPath`, and
+/// loads that version's D3D12Core.dll from the path beside the exe. With
+/// only the version export (run 7/8) the loader read a null path and
+/// crashed inside d3d12.dll on Windows 10 19045; both exports, exported as
+/// data, are what the loader wants.
+#[cfg(windows)]
+#[used]
+#[unsafe(no_mangle)]
+pub static D3D12SDKVersion: u32 = 620;
+
+/// A pointer to the Agility runtime's path, as `const char*` in C.
+#[cfg(windows)]
+#[repr(transparent)]
+pub struct D3D12SdkPath(*const u8);
+// SAFETY: it points to a constant.
+#[cfg(windows)]
+unsafe impl Sync for D3D12SdkPath {}
+
+#[cfg(windows)]
+#[used]
+#[unsafe(no_mangle)]
+pub static D3D12SDKPath: D3D12SdkPath = D3D12SdkPath(c".\\D3D12\\".as_ptr().cast());
+
 mod census;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
