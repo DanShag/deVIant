@@ -29,4 +29,12 @@ fn main() {
     {
         println!("cargo:rustc-env=DEVIANT_COMMIT={commit}");
     }
+
+    // Agility SDK opt-in (as in larp's build.rs): export both data symbols
+    // the D3D12 loader reads, and delay-load d3d12.dll so it is read on
+    // first use, after the exports are in place.
+    println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
+    println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+    println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
 }
