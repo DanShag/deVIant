@@ -232,8 +232,14 @@ Start with defaults (`0` overrides) and toggle one variable at a time when bisec
 | `VICTORY_JOIN_PARTS=8` | Allow up to eight submission parts to share preparation on the async path |
 | `VICTORY_AMBIENT=0.6` | Set the ambient fallback estimate strength |
 | `VICTORY_PIPELINE_BOOK=1` | Record used pipelines for `victory warm --used` |
-| `VICTORY_D3D12_DEBUG=1` | Enable D3D12 Debug Layer (diagnostics build) |
-| `VICTORY_D3D12_DRED=light` | Lightweight device-removed diagnostics (diagnostics build) |
+| `VICTORY_D3D12_DEBUG=1` | Enable D3D12 Debug Layer (diagnostics build; Windows 11 only under the Agility runtime — see note) |
+| `VICTORY_D3D12_DRED=light` | Lightweight device-removed diagnostics (diagnostics build; also works on Windows 10) |
+
+> **Windows 10 + Agility note:** on Windows 10 (19045), `D3D12GetDebugInterface` fails with `0x887A002D` while the Agility
+> runtime is active, and `d3d12SDKLayers.dll` is never loaded (probe evidence: the failure occurs with no device created,
+> after a device is created, and with a deliberately corrupt layers file — the loader never attempts the app-local layers;
+> `ID3D12DeviceRemovedExtendedDataSettings` attaches from the same call). On Windows 10, DRED is the practical witness.
+> The Debug Layer verifies clean on Windows 11.
 | `VICTORY_GPU_TIMING=1` | GPU command/list timing (diagnostics build; alters execution timing) |
 
 Do not enable Debug Layer, captures or `VICTORY_GPU_TIMING=1` for FPS benchmarks.
