@@ -3300,6 +3300,9 @@ impl<'a> Lower<'a> {
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
         }
+        if super::triangle::mode() == super::triangle::Mode::NoGs {
+            return Val::I32(self.s.m.i32((1.0f32 / 3.0).to_bits()));
+        }
         if super::triangle::enabled() {
             let input = super::triangle::weights(&mut self.s.inputs, mode);
             return match input {
@@ -11420,11 +11423,38 @@ impl<'a> Lower<'a> {
                 };
                 (attribute, eval)
             }
-            // P0, the provoking vertex: a flat (nointerpolation) input.
+            // P0, the provoking vertex: a flat (nointerpolation) input, or
+            // matches the row's float interpolation mode under `Mode::NoGs` so
+            // interpolated and constant modes never mix on one row.
             Interp::Vertex {
                 attribute,
                 vertex: 2,
-            } => (attribute, Eval::Mode(1)),
+            } => {
+                let mode = if super::triangle::mode() == super::triangle::Mode::NoGs
+                    && self.interpolated(attribute.row)
+                    && (name.ends_with("_f16")
+                        || self
+                            .find_input(attribute.row, attribute.channel)
+                            .is_some_and(|(id, _)| self.s.inputs[id].comp == 9))
+                {
+                    self.x
+                        .io
+                        .interps
+                        .iter()
+                        .find_map(|(_, i)| match i {
+                            Interp::Interpolated {
+                                attribute: a,
+                                barycentric,
+                                ..
+                            } if a.row == attribute.row => interp_mode(*barycentric),
+                            _ => None,
+                        })
+                        .unwrap_or(2)
+                } else {
+                    1
+                };
+                (attribute, Eval::Mode(mode))
+            }
             // P10 and P20: what the first and second halves weigh, P1 - P0
             // and P2 - P0, which is what the hardware holds for an
             // attribute the program also interpolates.
@@ -11571,6 +11601,9 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
+        if super::triangle::mode() == super::triangle::Mode::NoGs {
+            return false;
+        }
         self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
             Interp::Vertex { attribute, vertex } => {
@@ -11611,6 +11644,33 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
+        if super::triangle::mode() == super::triangle::Mode::NoGs {
+            if !p0 {
+                return Ok(self.s.m.i32(0));
+            }
+            let e = &self.s.inputs[id];
+            let mode = if e.usage != 0 {
+                e.interp
+            } else if e.comp == 9 {
+                let row = e.row;
+                self.s
+                    .inputs
+                    .iter()
+                    .find(|o| o.row == row && o.usage != 0)
+                    .map_or(2, |o| o.interp)
+            } else {
+                1
+            };
+            let e = &mut self.s.inputs[id];
+            if e.interp != mode && e.usage != 0 {
+                return Err("one input interpolated two ways");
+            }
+            e.interp = mode;
+            return match self.load_any_input(id, col) {
+                Val::I32(x) => Ok(x),
+                _ => Err("an input"),
+            };
+        }
         let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
@@ -11630,6 +11690,12 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+        if super::triangle::mode() == super::triangle::Mode::NoGs {
+            return match self.load_any_input(id, col) {
+                Val::I32(v) => Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, v, self.s.t.f32)),
+                _ => Err("a triangle input"),
+            };
+        }
         if super::triangle::enabled() {
             let (id, col) = if k == 0 {
                 (id, col)

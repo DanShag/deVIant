@@ -668,36 +668,33 @@ impl HostPipeline {
         }
 
         let pixel = stages.get(1).map(|(s, _)| s);
-        let triangle = host.triangle_inputs
-            && pixel.is_some_and(|s| {
-                s.translated()
-                    .is_some_and(|t| victory_shader::emit::needs_barycentrics(&t.host.dxil))
-            });
         let vs = &stages[0].0.translated()?.host.dxil;
-        let mut ps_code = code(1);
+        let ps_orig = code(1);
+        let mut ps_code = ps_orig;
         let mut geometry = None;
-        if triangle {
-            if g.topology != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE {
-                return refuse("the barycentric fallback requires triangle input", shaders);
-            }
-            let ps = match pixel?.triangle_pixel() {
-                Ok(ps) => ps,
-                Err(e) => {
-                    tracing::warn!(error = e, ?shaders, "no pixel shader with triangle inputs");
+        let mut triangle = false;
+        if host.triangle_inputs
+            && let Some(ps_shader) = pixel
+            && ps_shader
+                .translated()
+                .is_some_and(|t| victory_shader::emit::needs_barycentrics(&t.host.dxil))
+        {
+            let orig_bytes = code_bytes(&ps_orig);
+            let (resolved_ps, gs) = match resolve_barycentric_pixel(host, vs, Some(ps_shader), &orig_bytes) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    tracing::warn!(%error, ?shaders, "no host pixel/geometry shader for barycentrics");
                     return None;
                 }
             };
-            match victory_shader::emit::triangle_inputs_gs(vs, ps) {
-                Ok(Some(gs)) => geometry = Some(gs),
-                Ok(None) => return refuse("the portable pixel shader declares no triangle inputs", shaders),
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "no geometry stage for triangle inputs");
-                    return None;
-                }
+            if gs.is_some() && g.topology != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE {
+                return refuse("the barycentric fallback requires triangle input", shaders);
             }
+            triangle = gs.is_some();
+            geometry = gs;
             ps_code = D3D12_SHADER_BYTECODE {
-                pShaderBytecode: ps.as_ptr().cast(),
-                BytecodeLength: ps.len(),
+                pShaderBytecode: resolved_ps.as_ptr().cast(),
+                BytecodeLength: resolved_ps.len(),
             };
         }
         // A pipeline the title makes for rectangles gets a geometry stage
@@ -725,7 +722,7 @@ impl HostPipeline {
             None => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&code(0)), &code_bytes(&ps_code)],
                 &state,
             ),
         };
@@ -988,6 +985,37 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
+fn no_gs_barycentrics_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("VICTORY_BARYCENTRICS_NO_GS").is_none_or(|v| v != "0")
+    })
+}
+
+fn resolve_barycentric_pixel<'a>(
+    host: &crate::host::Host,
+    vs: &[u8],
+    pixel: Option<&'a Arc<Shader>>,
+    ps: &'a [u8],
+) -> Result<(&'a [u8], Option<Vec<u8>>), String> {
+    use victory_shader::emit::{needs_barycentrics, triangle_inputs_gs};
+    if !(host.triangle_inputs && needs_barycentrics(ps)) {
+        return Ok((ps, None));
+    }
+    let ps_shader = pixel.ok_or("no pixel shader")?;
+    if no_gs_barycentrics_enabled() {
+        match ps_shader.no_gs_pixel() {
+            Ok(no_gs) => return Ok((no_gs, None)),
+            Err(e) => tracing::info!(?pixel, reason = %e, "no-gs barycentrics fell back to triangle GS"),
+        }
+    }
+    let ps = ps_shader.triangle_pixel()?;
+    let gs = triangle_inputs_gs(vs, ps)
+        .map_err(|e| e.to_string())?
+        .ok_or("mesh pixel shader did not declare its corner inputs")?;
+    Ok((ps, Some(gs)))
+}
+
 fn corner_mesh_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_MESH_CORNER").is_none_or(|v| v != "0"))
@@ -998,20 +1026,11 @@ fn mesh_pixel_and_gs<'a>(
     vertex_dxil: &[u8],
     pixel: Option<&'a Arc<Shader>>,
 ) -> Result<(&'a [u8], Option<Vec<u8>>), String> {
-    use victory_shader::emit::{needs_barycentrics, triangle_inputs_gs};
     let ps = match pixel {
         Some(ps) => &ps.translated().ok_or("mesh pixel shader did not translate")?.host.dxil[..],
         None => &[],
     };
-    if host.triangle_inputs && needs_barycentrics(ps) {
-        let ps = pixel.ok_or("no pixel shader")?.triangle_pixel()?;
-        let gs = triangle_inputs_gs(vertex_dxil, ps)
-            .map_err(|e| e.to_string())?
-            .ok_or("mesh pixel shader did not declare its corner inputs")?;
-        Ok((ps, Some(gs)))
-    } else {
-        Ok((ps, None))
-    }
+    resolve_barycentric_pixel(host, vertex_dxil, pixel, ps)
 }
 
 fn mesh_graphics_pso(

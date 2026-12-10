@@ -123,7 +123,7 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
 pub use mesh_expand::{MeshCorner, MeshExpansion, SLOT_MESH_DATA};
 pub use rect::rect_list_gs;
-pub use triangle::{needs_barycentrics, triangle_inputs_gs, with_triangle_inputs};
+pub use triangle::{needs_barycentrics, triangle_inputs_gs, with_no_gs_barycentrics, with_triangle_inputs};
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_TWIN_BIAS_MASK, VIEW_TWIN_BIAS_SHIFT, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
@@ -937,7 +937,7 @@ fn emission_parts<'a>(
     };
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
-    if pixel && triangle::enabled() {
+    if pixel && triangle::drops_barycentrics() {
         inputs.retain(|e| e.kind != 28);
     }
     let mut outputs = sig(FourCC::OSG1)?;
@@ -3360,6 +3360,45 @@ mod barycentric_tests {
             }
         }
         eprintln!("triangle inputs drew 64 matching samples on hardware");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn no_gs_barycentrics_emits_valid_dxil_without_gs() {
+        use super::host::{Draw, Host};
+
+        let vs = interpolation_vertex_shader();
+        let ps = with_no_gs_barycentrics(|| first_half_pixel(true));
+        assert!(!needs_barycentrics(&ps.dxil));
+        assert_eq!(triangle_inputs_gs(&vs.dxil, &ps.dxil).unwrap(), None);
+        validate(&ps);
+        if let Ok(host) = Host::new(false) {
+            let _one = super::valu_tests::ONE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (root, pso) = host.pipeline(&vs, &ps).expect("no-gs barycentric pipeline");
+            let vertices = [
+                -1.0, 1.0, 0.5, 1.0, 2.0, 0.0, 0.0, 0.0,
+                -2.0, -6.0, 1.0, 2.0, 6.0, 0.0, 0.0, 0.0,
+                12.0, 4.0, 2.0, 4.0, 10.0, 0.0, 0.0, 0.0,
+            ];
+            let out = host
+                .draw(
+                    &root,
+                    &pso,
+                    &Draw {
+                        roots: Vec::new(),
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &vertices,
+                        stride: 32,
+                        size: (8, 8),
+                        mesh_groups: 0,
+                    },
+                )
+                .expect("draw with no-gs barycentrics");
+            assert_eq!(out.len(), 64);
+        }
     }
 
     #[test]

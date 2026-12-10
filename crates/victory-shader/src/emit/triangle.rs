@@ -14,8 +14,15 @@ const PACKED_WEIGHTS: &str = "VICTORYPACKEDWEIGHTS";
 const PACKED_CORNER: &str = "VICTORYPACKEDCORNER";
 const REGISTERS: u32 = 32;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Native,
+    GeometryStage,
+    NoGs,
+}
+
 thread_local! {
-    static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MODE: std::cell::Cell<Mode> = const { std::cell::Cell::new(Mode::Native) };
 }
 
 pub(super) fn generated(e: &SigElement) -> bool {
@@ -26,21 +33,40 @@ fn packed(e: &SigElement) -> bool {
     matches!(e.name.as_str(), PACKED_WEIGHTS | PACKED_CORNER)
 }
 
-/// Emit a pixel shader with additional ordinary triangle inputs instead of
-/// using the rasterizer's optional barycentric operations.
-pub fn with_triangle_inputs<R>(emit: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
+fn with_mode<R>(mode: Mode, emit: impl FnOnce() -> R) -> R {
+    struct Restore(Mode);
     impl Drop for Restore {
         fn drop(&mut self) {
-            ENABLED.set(self.0);
+            MODE.set(self.0);
         }
     }
-    let _restore = Restore(ENABLED.replace(true));
+    let _restore = Restore(MODE.replace(mode));
     emit()
 }
 
+/// Emit a pixel shader with additional ordinary triangle inputs instead of
+/// using the rasterizer's optional barycentric operations.
+pub fn with_triangle_inputs<R>(emit: impl FnOnce() -> R) -> R {
+    with_mode(Mode::GeometryStage, emit)
+}
+
+/// Emit a pixel shader without `SV_Barycentrics` or `attributeAtVertex` by
+/// falling back to standard hardware interpolation and center weights (`1/3`).
+/// Eliminates the geometry stage on GPUs without native barycentrics.
+pub fn with_no_gs_barycentrics<R>(emit: impl FnOnce() -> R) -> R {
+    with_mode(Mode::NoGs, emit)
+}
+
+pub(super) fn mode() -> Mode {
+    MODE.get()
+}
+
 pub(super) fn enabled() -> bool {
-    ENABLED.get()
+    mode() == Mode::GeometryStage
+}
+
+pub(super) fn drops_barycentrics() -> bool {
+    mode() != Mode::Native
 }
 
 /// Whether the translator's DXIL declares the optional Barycentrics feature.

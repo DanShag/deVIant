@@ -123,23 +123,39 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     }
 }
 
-/// A pixel shader which takes barycentrics from the triangle geometry stage.
-/// It shares the original's bindings but has a separate on-disk key.
-pub(crate) fn triangle_pixel(container: &[u8]) -> Result<Vec<u8>, String> {
-    let translate = |c: &[u8]| {
-        victory_shader::emit::with_triangle_inputs(|| victory_shader::emit::translate(c))
-            .map_err(|e| e.to_string())
-    };
+fn cached_pixel(
+    container: &[u8],
+    tag: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<Vec<u8>, String> {
     let shader = match CACHE.get() {
         Some(cache) => {
             let mut key = blake3::Hasher::new();
             key.update(&build());
-            key.update(b"triangle pixel inputs");
+            key.update(tag);
             cached(cache, key.finalize().as_bytes(), container, translate)
         }
         None => translate(container),
     }?;
     Ok(shader.dxil)
+}
+
+/// A pixel shader which takes barycentrics from the triangle geometry stage.
+/// It shares the original's bindings but has a separate on-disk key.
+pub(crate) fn triangle_pixel(container: &[u8]) -> Result<Vec<u8>, String> {
+    cached_pixel(container, b"triangle pixel inputs", |c| {
+        victory_shader::emit::with_triangle_inputs(|| victory_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// A pixel shader with `SV_Barycentrics` and `attributeAtVertex` lowered to
+/// ordinary hardware interpolation and center weights (eliminates the GS stage).
+pub(crate) fn no_gs_pixel(container: &[u8]) -> Result<Vec<u8>, String> {
+    cached_pixel(container, b"no-gs barycentric pixel", |c| {
+        victory_shader::emit::with_no_gs_barycentrics(|| victory_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    })
 }
 
 /// Single-pass corner vertex shader lowered from a mesh program, cached under
