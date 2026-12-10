@@ -135,8 +135,18 @@ impl Hardware {
 
 pub(crate) fn default_device() -> Result<ID3D12Device> {
     let mut device = None;
-    // SAFETY: the output is a valid, initialized COM out-parameter.
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)? };
+    // Try explicit hardware adapter enumeration first: under the Agility SDK
+    // runtime on Windows 10, `D3D12CreateDevice(None, ...)` can fail inside `d3d12.dll`.
+    // SAFETY: valid DXGI/D3D12 COM out-parameters; falls back to `None` adapter if enumeration fails.
+    unsafe {
+        let created = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapters1(0))
+            .and_then(|adapter| D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device));
+        if created.is_err() {
+            device = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        }
+    }
     device.ok_or_else(windows::core::Error::empty)
 }
 

@@ -7233,8 +7233,11 @@ impl HostList {
         }
     }
 
-    /// Notes a pipeline the list binds.
+    /// Notes a pipeline the list binds (retained only when DRED tracing is enabled).
     pub(crate) fn used_pipeline(&self, name: &str) {
+        if !dred_any() {
+            return;
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());

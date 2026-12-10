@@ -1002,17 +1002,32 @@ impl TextureQueue {
     ///   (run 52: 98% of the drawn pixels had no colour texture in the
     ///   first 3D frames).
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        let mut again: Vec<(u64, u32, u64)> = Vec::new();
+        let mut again: Vec<(bool, std::cmp::Reverse<u64>, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
         for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
-            class.push((w.written, index, w.write));
+            if w.looks > 0 || w.mapped > 0 {
+                // Missing/partial uploads (`checked.2 == 0`) take priority over
+                // already-uploaded `recheck` polls (`checked.2 != 0`).
+                again.push((w.checked.2 != 0, std::cmp::Reverse(w.write), index, w.write));
+            } else {
+                fresh.push((w.written, index, w.write));
+            }
         }
-        // By the number of the write, counted over the run.
-        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
-        again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
+        again.sort_unstable_by_key(|a| (a.0, a.1));
+        // Fresh slots: newest write first, alternating with oldest inside the loop.
+        fresh.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+        // Reserve up to half of the pass budget for fresh writes so a backlog
+        // of unmapped/recheck retries cannot starve newly visible textures.
+        let again_cap = if fresh.is_empty() {
+            max
+        } else {
+            max.saturating_sub((max / 2).min(fresh.len()))
+        };
+        let mut order: Vec<(u32, u64)> = again
+            .iter()
+            .take(again_cap)
+            .map(|&(_, _, index, write)| (index, write))
+            .collect();
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
             order.push((fresh[new].1, fresh[new].2));
@@ -5640,6 +5655,34 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    #[test]
+    fn texture_queue_reserves_fresh_slots_under_heavy_recheck_backlog() {
+        let mut q = TextureQueue::default();
+        // 40 `again` slots (20 rechecks + 20 unmapped `later`) and 20 `fresh` slots.
+        for i in 0..40u32 {
+            q.written(i, 1, 0, false);
+        }
+        let initial = q.due(1, 100);
+        for (idx, write) in initial {
+            if idx < 20 {
+                q.recheck(idx, write, 2, (0x1000, 4096), 0xdead_beef, 1, 1);
+            } else {
+                q.later(idx, write, 1, 4);
+            }
+        }
+        for i in 100..120u32 {
+            q.written(i, 2, 0, false);
+        }
+        let batch = q.due(2, 16);
+        assert_eq!(batch.len(), 16);
+        let fresh_count = batch.iter().filter(|(idx, _)| *idx >= 100).count();
+        let unmapped_count = batch.iter().filter(|(idx, _)| (20..40).contains(idx)).count();
+        let recheck_count = batch.iter().filter(|(idx, _)| *idx < 20).count();
+        assert_eq!(fresh_count, 8, "half of the budget must be reserved for fresh textures");
+        assert_eq!(unmapped_count, 8, "missing/partial retries must lead recheck polls");
+        assert_eq!(recheck_count, 0);
     }
 
     /// Textures of which only the smallest levels are held, packed into

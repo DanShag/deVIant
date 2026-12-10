@@ -3,6 +3,28 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+/// Agility SDK opt-in: exported in `.data` so `main()` can match an app-local
+/// `.\D3D12\D3D12Core.dll` before delay-loaded `d3d12.dll` reads it, while
+/// keeping default `4` on systems without an app-local Agility folder (e.g.
+/// inbox Windows 11).
+#[cfg(windows)]
+#[used]
+#[unsafe(no_mangle)]
+pub static D3D12SDKVersion: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
+
+/// Relative path from the executable directory to the Agility SDK runtime DLLs.
+#[cfg(windows)]
+#[repr(transparent)]
+pub struct D3D12SdkPath(*const u8);
+// SAFETY: points to a `'static` NUL-terminated ASCII literal.
+#[cfg(windows)]
+unsafe impl Sync for D3D12SdkPath {}
+
+#[cfg(windows)]
+#[used]
+#[unsafe(no_mangle)]
+pub static D3D12SDKPath: D3D12SdkPath = D3D12SdkPath(c".\\D3D12\\".as_ptr().cast());
+
 mod census;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -174,7 +196,17 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    let agility_version = victory_loader::agility::exe_local_sdk_version();
+    #[cfg(windows)]
+    if let Some(ver) = agility_version {
+        D3D12SDKVersion.store(ver, std::sync::atomic::Ordering::Release);
+    }
     victory_core::logging::init("info");
+    #[cfg(windows)]
+    if let Some(ver) = agility_version {
+        victory_loader::agility::log_configured(ver);
+    }
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {

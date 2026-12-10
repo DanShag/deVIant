@@ -22,6 +22,8 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+pub mod agility;
+#[cfg(windows)]
 mod console_insn;
 mod crash;
 pub mod prepare;
@@ -37,6 +39,8 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+#[cfg(windows)]
+pub mod watchdog;
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
