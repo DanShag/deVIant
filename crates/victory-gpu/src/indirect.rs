@@ -595,6 +595,110 @@ pub(crate) fn open_batch(
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
 }
 
+/// Compute shaders whose indirect dispatch counts are bounded by their
+/// writer, screen size, or CPU setup (`larp-gpu/src/indirect.rs`, sorted by hash),
+/// safe to issue via direct `ExecuteIndirect` without a clamp compute pass
+/// (`VICTORY_INDIRECT_DIRECT_BOUNDED`, default on).
+const BOUNDED_COMPUTE: &[&str] = &[
+    "0184869d6e47e5fa", // Gather_Classified_8
+    "037ba4fa5aecbf89", // Gather_Classified_15
+    "06796b9a23b4a7b1", // GatherRaymarchedLocalLightsClassified13
+    "0a4eca09cad151c0", // Gather_Classified_31
+    "0d6e8ac93ccea91b", // GatherRaymarchedLocalLightsClassified6
+    "13f18b271bfdaca6", // GatherRaymarchedLocalLightsClassified28
+    "1ac5f63486c4698b", // GatherRaymarchedLocalLightsClassified30
+    "20ab5ea44cad8dca", // GatherRaymarchedLocalLightsClassified3
+    "26cf79a814c4a7c8", // Gather_Classified_25
+    "2854b7f2e22168ed", // NearPlaneTileClassificationSingleRender_UseEarlyOut
+    "2862e80ae0bfbd1f", // Gather_Classified_5
+    "2d1a812e23c2b70f", // GatherRaymarchedLocalLightsClassified11
+    "2dc1a06791036e46", // GatherRaymarchedLocalLightsClassified8
+    "374e035a642e7955", // NearPlaneTileClassificationSingleRender_BoundsCheck_UseEarlyOut
+    "38c735dff962d023", // Sweep
+    "3b471c122be79b3e", // BatchCullMeshlets
+    "481d8caa494c661c", // Gather_Classified_22
+    "4a88a9732b2f30c4", // GatherRaymarchedLocalLightsClassified10
+    "4c97c2ac777ebc3c", // GatherRaymarchedLocalLightsClassified5
+    "4c9cd93d98b9347f", // GatherRaymarchedLocalLightsClassified15
+    "4fed4bf6248dbea2", // GatherRaymarchedLocalLightsClassified29
+    "542917a7b1af4dcd", // GatherRaymarchedLocalLightsClassified21
+    "5b919f378a79b1a1", // GatherRaymarchedLocalLightsClassified19
+    "5d31643ffcd84085", // Gather_Classified_27
+    "5d6ccbb896943e8f", // NearPlaneTileClassificationSingleRender
+    "5e197ce95da2d6ad", // GatherRaymarchedLocalLightsClassified22
+    "63381c3250b287fa", // SpatialFilter_Std
+    "6697dff15287e544", // GatherRaymarchedLocalLightsClassified16
+    "6f47c21364591991", // NearPlaneTileClassificationSingleRender_BoundsCheck
+    "7398df71d31fc190", // GatherRaymarchedLocalLightsClassified4
+    "756fa3f4e4b4e935", // Gather_Classified_29
+    "764ca63daec9c616", // BatchCullMeshlets_ParaboloidShadows
+    "776d835da5ffa646", // Gather_Classified_18
+    "782e8e19cfa21ce1", // GatherRaymarchedLocalLightsClassified12
+    "7a071f906f98311b", // GatherRaymarchedLocalLightsClassified20
+    "7c1419b5888b6d38", // Gather_Classified_4
+    "7cd148448c6f5f5e", // ClearTileSingleRender
+    "84eafa50504bc9ef", // Gather_Classified_16
+    "85f8e9aba7fde2a6", // Gather_Classified_20
+    "87df99711607dd60", // Gather_Classified_19
+    "8a7b68076089f7a8", // Gather_Classified_17
+    "8bbcbda6008eaa37", // Gather_Classified_2
+    "8d0899ce5fcf72a7", // GatherRaymarchedLocalLightsClassified9
+    "90f66a7ce8cd6085", // Gather_Classified_7
+    "9146291b38ea9ce1", // BatchCullInitArgs
+    "915ed81ea580a276", // Gather_Classified_3
+    "919bafe017d59512", // Gather_Classified_11
+    "95233550c259a69e", // GatherRaymarchedLocalLightsClassified31
+    "962a7cfc5520cf4f", // GatherRaymarchedLocalLightsClassified7
+    "982f3cccd5c04294", // ReconstructRaymarchClassifiedNoAlpha
+    "9c15f00bc28065f6", // GatherRaymarchedLocalLightsClassified0
+    "9c6637ef8c1f1d96", // Gather_Classified_13
+    "a76402b7158613cf", // Gather_Classified_23
+    "a9983f75e1e974a1", // GatherRaymarchedLocalLightsClassified14
+    "aa1b3f9d32f16240", // FillTileSingleRender
+    "ab8bd5a9904baf76", // GatherRaymarchedLocalLightsClassified2
+    "b3077d23eaff71b8", // Gather_Classified_14
+    "b461734931c923ed", // GatherRaymarchedLocalLightsClassified18
+    "b4939788e50c1ed7", // Gather_Classified_12
+    "b90ad53ea8b086b0", // GatherRaymarchedLocalLightsClassified26
+    "bba90b2f0ff2eada", // Gather_Classified_9
+    "bc6ca78d5425c179", // Gather_Classified_1
+    "c33149466b5352ed", // Gather_Classified_28
+    "c5c4a7e31b5aa399", // GatherRaymarchedLocalLightsClassified27
+    "c7feccae4e01e454", // Gather_Classified_0
+    "ce30cb330ef34306", // Gather_Classified_10
+    "d1934235b4c1a802", // GatherRaymarchedLocalLightsClassified17
+    "d6328cc01ebc6026", // FillTileSingleRender_BoundsCheck
+    "d650520811a54b13", // ClearTileSingleRender_BoundsCheck
+    "d9978c76c746d809", // ReconstructRaymarchClassifiedFull
+    "dafaedf3b3cf3c09", // GatherRaymarchedLocalLightsClassified1
+    "db18772fff8e2c62", // Gather_Classified_21
+    "dd1a1a8167ae636e", // Gather_Classified_24
+    "df3aef23e6df0b24", // Gather_Classified_6
+    "e1efefa86dc88889", // ComputeTimestep
+    "e5008781a83e9e6d", // Gather_Classified_26
+    "e510f34f4e2abadb", // GatherRaymarchedLocalLightsClassified23
+    "e71c92f2a86c8760", // GatherRaymarchedLocalLightsClassified24
+    "e8dae012dd07a9ba", // BatchCullMeshlets_ParaboloidShadows_Prev
+    "ede59e0c382bd4d9", // Gather_Classified_30
+    "fb251bdc3c450bd3", // GatherRaymarchedLocalLightsClassified25
+    "fc5e66f8f873d3bb", // BatchCullMeshlets_Prev
+    "ff6fdf23ce0b9048", // SpatialFilter
+];
+
+pub(crate) fn is_bounded_compute(hash: &str) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ENABLED.get_or_init(|| {
+        std::env::var_os("VICTORY_INDIRECT_DIRECT_BOUNDED").is_none_or(|v| v != "0")
+    });
+    on && BOUNDED_COMPUTE.binary_search(&hash).is_ok()
+}
+
+/// Returns how [`barrier_groups`] must not override: tests check `BOUNDED_COMPUTE`.
+#[cfg(test)]
+fn bounded_compute_list() -> &'static [&'static str] {
+    BOUNDED_COMPUTE
+}
+
 /// The batched clamp's root signature and pipeline on `device`, for the
 /// replayer.
 #[cfg(feature = "diagnostics")]
@@ -3136,6 +3240,18 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
 
     /// Records past the list's budget come out empty, and one read by many
     /// executions is charged for each.
+    #[test]
+    fn bounded_compute_table_is_sorted_and_excludes_over_shaders() {
+        let list = bounded_compute_list();
+        assert!(list.is_sorted(), "BOUNDED_COMPUTE must stay sorted for binary search");
+        for known in ["776d835da5ffa646", "8bbcbda6008eaa37", "9146291b38ea9ce1"] {
+            assert!(is_bounded_compute(known), "expected bounded hash {known}");
+        }
+        for over in ["2dc364df5d3278b8", "940c2635dc1312f4", "0ea6fac38d096770", "unknown_hash"] {
+            assert!(!is_bounded_compute(over), "must not skip clamp for {over}");
+        }
+    }
+
     #[test]
     fn hardware_batch_expands_mesh_indirect_arguments() {
         let Some(mut card) = WarpHarness::on(false) else {

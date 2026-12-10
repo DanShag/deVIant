@@ -5722,8 +5722,20 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
-        // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let direct_bounded = kind == DISPATCH
+            && max == 1
+            && count.is_none()
+            && stride >= 12
+            && p.stages
+                .first()
+                .is_some_and(|s| crate::indirect::is_bounded_compute(&s.shader.hash));
+        // One record without a count: clamped in a batch (`batches`), except
+        // verified bounded compute dispatches which read the refreshed copy directly.
+        let batch = if direct_bounded {
+            args.refresh(list, arguments, len);
+            self.window = None;
+            Some((args.buffer.clone(), args.offset(arguments)))
+        } else if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {

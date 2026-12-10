@@ -2318,34 +2318,121 @@ pub(super) enum BarrierNeed {
     WarOrUnknown,
 }
 
-/// Returns how [`barrier_groups`] must order `groups[0..count]` on the host.
-///
-/// Pure non-UAV texture transitions (e.g. `RENDER_TARGET -> SHADER_RESOURCE`,
-/// `DEPTH_STENCIL_WRITE -> SHADER_RESOURCE`, `RENDER_TARGET -> NO_ACCESS`)
-/// are already synchronized per-resource by `ensure_state` transitions, so
-/// emitting a global UAV flush for them only stalls the GPU pipeline.
-///
-/// By contrast, any Write-After-Read (`WAR`: prior non-`NONE` work followed by
-/// `UNORDERED_ACCESS`, `COPY_DEST`, `RAYTRACING_ACCELERATION_STRUCTURE_WRITE`,
-/// or `COMMON`) must never be skipped by `uav_dirty`, because host title-memory
-/// buffers remain in `UNORDERED_ACCESS`/`COMMON` without per-resource transitions.
 #[cfg(windows)]
-pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> BarrierNeed {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct BarrierScope {
+    pub(super) sync_before: u32,
+    pub(super) sync_after: u32,
+}
+
+#[cfg(windows)]
+impl BarrierScope {
+    const ALL: Self = Self {
+        sync_before: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_ALL.0 as u32,
+        sync_after: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_ALL.0 as u32,
+    };
+}
+
+#[cfg(windows)]
+fn sanitize_sync(raw: u32) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL_SHADING,
+        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_DRAW,
+        D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+        D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_INDEX_INPUT,
+        D3D12_BARRIER_SYNC_NON_PIXEL_SHADING, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+        D3D12_BARRIER_SYNC_RAYTRACING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+        D3D12_BARRIER_SYNC_RESOLVE, D3D12_BARRIER_SYNC_VERTEX_SHADING,
+    };
+    const DIRECT_VALID: u32 = (D3D12_BARRIER_SYNC_ALL.0
+        | D3D12_BARRIER_SYNC_DRAW.0
+        | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+        | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+        | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+        | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
+        | D3D12_BARRIER_SYNC_RENDER_TARGET.0
+        | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        | D3D12_BARRIER_SYNC_COPY.0
+        | D3D12_BARRIER_SYNC_RESOLVE.0
+        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+        | D3D12_BARRIER_SYNC_ALL_SHADING.0
+        | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0
+        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0) as u32;
+    const RT_BITS: u32 = (D3D12_BARRIER_SYNC_RAYTRACING.0
+        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0) as u32;
+    if raw == 0 || (raw & !(DIRECT_VALID | RT_BITS)) != 0 {
+        return D3D12_BARRIER_SYNC_ALL.0 as u32;
+    }
+    let mapped = (raw & DIRECT_VALID)
+        | if (raw & RT_BITS) != 0 {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32
+        } else {
+            0
+        };
+    if mapped == 0 {
+        D3D12_BARRIER_SYNC_ALL.0 as u32
+    } else {
+        mapped
+    }
+}
+
+#[cfg(windows)]
+fn enhanced_barriers_enabled(host: &crate::host::Host) -> bool {
+    use std::sync::OnceLock;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
+    };
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let switch_on = std::env::var_os("VICTORY_ENHANCED_BARRIERS").is_none_or(|v| v != "0");
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: `o` has exact size and layout for `OPTIONS12`.
+        let supported = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        }
+        .is_ok()
+            && o.EnhancedBarriersSupported.as_bool();
+        let active = switch_on && supported;
+        tracing::info!(
+            enhanced_barriers = active,
+            supported,
+            switch_on,
+            "scoped enhanced global barriers"
+        );
+        active
+    })
+}
+
+/// Returns how [`barrier_groups`] must order `groups[0..count]` on the host
+/// along with the unioned pipeline sync scopes of contributing entries.
+#[cfg(windows)]
+pub(super) fn classify_barrier_groups(count: u32, groups: *const u8) -> (BarrierNeed, BarrierScope) {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST,
         D3D12_BARRIER_ACCESS_NO_ACCESS,
         D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_TYPE_BUFFER,
-        D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER,
-        D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_ALL,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_NONE,
+        D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+        D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER,
+        D3D12_TEXTURE_BARRIER,
     };
 
     if count == 0 {
-        return BarrierNeed::None;
+        return (BarrierNeed::None, BarrierScope::ALL);
     }
     if groups.is_null() {
         record_barrier_keep(5);
-        return BarrierNeed::WarOrUnknown;
+        return (BarrierNeed::WarOrUnknown, BarrierScope::ALL);
     }
     const TEXTURE_STRIDE: usize = size_of::<D3D12_TEXTURE_BARRIER>();
     const _: () = assert!(TEXTURE_STRIDE == 64);
@@ -2358,6 +2445,23 @@ pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> BarrierN
         | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
 
     let mut raw_reason: Option<usize> = None;
+    let mut war_reason: Option<usize> = None;
+    let mut sync_before: u32 = 0;
+    let mut sync_after: u32 = 0;
+    let record_scope = |before: i32, after: i32, sb: &mut u32, sa: &mut u32| {
+        *sb |= sanitize_sync(before as u32);
+        let mapped_after = if after == D3D12_BARRIER_SYNC_NONE.0 {
+            D3D12_BARRIER_SYNC_ALL.0 as u32
+        } else {
+            let mut m = sanitize_sync(after as u32);
+            if (m & D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32) != 0 {
+                m |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+            }
+            m
+        };
+        *sa |= mapped_after;
+    };
+
     for i in 0..count as usize {
         // SAFETY: `groups` is the title's live array of `count` barrier groups.
         let g = unsafe { groups.cast::<RawBarrierGroup>().add(i).read_unaligned() };
@@ -2366,22 +2470,23 @@ pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> BarrierN
         }
         if g.ptr < 0x10000 {
             record_barrier_keep(2);
-            return BarrierNeed::WarOrUnknown;
+            return (BarrierNeed::WarOrUnknown, BarrierScope::ALL);
         }
         if g.ty == D3D12_BARRIER_TYPE_TEXTURE.0 {
             let base = g.ptr as *const u8;
             for j in 0..g.num_barriers as usize {
                 // SAFETY: `g.ptr` points to `g.num_barriers` `D3D12_TEXTURE_BARRIER` records.
                 let entry = unsafe { base.add(j * TEXTURE_STRIDE) };
-                let sync_before = unsafe { entry.cast::<i32>().read_unaligned() };
+                let entry_sync_before = unsafe { entry.cast::<i32>().read_unaligned() };
+                let entry_sync_after = unsafe { entry.add(4).cast::<i32>().read_unaligned() };
                 let access_before = unsafe { entry.add(8).cast::<i32>().read_unaligned() };
                 let res = unsafe { entry.add(24).cast::<usize>().read_unaligned() };
                 // Sanity-check resource pointer so any stride mismatch falls back conservatively.
                 if !(0x10000..0x0001_0000_0000_0000).contains(&res) {
                     record_barrier_keep(2);
-                    return BarrierNeed::WarOrUnknown;
+                    return (BarrierNeed::WarOrUnknown, BarrierScope::ALL);
                 }
-                if sync_before == D3D12_BARRIER_SYNC_NONE.0
+                if entry_sync_before == D3D12_BARRIER_SYNC_NONE.0
                     || access_before == D3D12_BARRIER_ACCESS_NO_ACCESS.0
                 {
                     continue;
@@ -2391,8 +2496,10 @@ pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> BarrierN
                 // need a RAW/WAW UAV barrier.
                 if (access_before & WRITE_ACCESS) != 0 {
                     raw_reason.get_or_insert(0);
+                    record_scope(entry_sync_before, entry_sync_after, &mut sync_before, &mut sync_after);
                 } else if access_before == D3D12_BARRIER_ACCESS_COMMON.0 {
                     raw_reason.get_or_insert(1);
+                    record_scope(entry_sync_before, entry_sync_after, &mut sync_before, &mut sync_after);
                 }
             }
         } else if g.ty == D3D12_BARRIER_TYPE_BUFFER.0 {
@@ -2400,16 +2507,16 @@ pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> BarrierN
             for j in 0..g.num_barriers as usize {
                 // SAFETY: `g.ptr` points to `g.num_barriers` `D3D12_BUFFER_BARRIER` records.
                 let entry = unsafe { base.add(j * BUFFER_STRIDE) };
-                let sync_before = unsafe { entry.cast::<i32>().read_unaligned() };
-                let sync_after = unsafe { entry.add(4).cast::<i32>().read_unaligned() };
+                let entry_sync_before = unsafe { entry.cast::<i32>().read_unaligned() };
+                let entry_sync_after = unsafe { entry.add(4).cast::<i32>().read_unaligned() };
                 let access_before = unsafe { entry.add(8).cast::<i32>().read_unaligned() };
                 let access_after = unsafe { entry.add(12).cast::<i32>().read_unaligned() };
                 let res = unsafe { entry.add(16).cast::<usize>().read_unaligned() };
                 if !(0x10000..0x0001_0000_0000_0000).contains(&res) {
                     record_barrier_keep(2);
-                    return BarrierNeed::WarOrUnknown;
+                    return (BarrierNeed::WarOrUnknown, BarrierScope::ALL);
                 }
-                if sync_before == D3D12_BARRIER_SYNC_NONE.0
+                if entry_sync_before == D3D12_BARRIER_SYNC_NONE.0
                     || access_before == D3D12_BARRIER_ACCESS_NO_ACCESS.0
                 {
                     continue;
@@ -2417,16 +2524,16 @@ pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> BarrierN
                 let before_write_only =
                     access_before != 0 && (access_before & !WRITE_ACCESS) == 0;
                 let after_writes = (access_after & WRITE_ACCESS) != 0
-                    || (sync_after != D3D12_BARRIER_SYNC_NONE.0
+                    || (entry_sync_after != D3D12_BARRIER_SYNC_NONE.0
                         && access_after == D3D12_BARRIER_ACCESS_COMMON.0);
                 if after_writes && !before_write_only {
-                    record_barrier_keep(3);
-                    return BarrierNeed::WarOrUnknown;
-                }
-                if (access_before & WRITE_ACCESS) != 0
+                    war_reason.get_or_insert(3);
+                    record_scope(entry_sync_before, entry_sync_after, &mut sync_before, &mut sync_after);
+                } else if (access_before & WRITE_ACCESS) != 0
                     || access_before == D3D12_BARRIER_ACCESS_COMMON.0
                 {
                     raw_reason.get_or_insert(3);
+                    record_scope(entry_sync_before, entry_sync_after, &mut sync_before, &mut sync_after);
                 }
             }
         } else if g.ty == D3D12_BARRIER_TYPE_GLOBAL.0 {
@@ -2434,11 +2541,11 @@ pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> BarrierN
             for j in 0..g.num_barriers as usize {
                 // SAFETY: `g.ptr` points to `g.num_barriers` `D3D12_GLOBAL_BARRIER` records.
                 let entry = unsafe { base.add(j * GLOBAL_STRIDE) };
-                let sync_before = unsafe { entry.cast::<i32>().read_unaligned() };
-                let sync_after = unsafe { entry.add(4).cast::<i32>().read_unaligned() };
+                let entry_sync_before = unsafe { entry.cast::<i32>().read_unaligned() };
+                let entry_sync_after = unsafe { entry.add(4).cast::<i32>().read_unaligned() };
                 let access_before = unsafe { entry.add(8).cast::<i32>().read_unaligned() };
                 let access_after = unsafe { entry.add(12).cast::<i32>().read_unaligned() };
-                if sync_before == D3D12_BARRIER_SYNC_NONE.0
+                if entry_sync_before == D3D12_BARRIER_SYNC_NONE.0
                     || access_before == D3D12_BARRIER_ACCESS_NO_ACCESS.0
                 {
                     continue;
@@ -2446,34 +2553,56 @@ pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> BarrierN
                 let before_write_only =
                     access_before != 0 && (access_before & !WRITE_ACCESS) == 0;
                 let after_writes = (access_after & WRITE_ACCESS) != 0
-                    || (sync_after != D3D12_BARRIER_SYNC_NONE.0
+                    || (entry_sync_after != D3D12_BARRIER_SYNC_NONE.0
                         && access_after == D3D12_BARRIER_ACCESS_COMMON.0);
                 if after_writes && !before_write_only {
-                    record_barrier_keep(4);
-                    return BarrierNeed::WarOrUnknown;
-                }
-                if (access_before & WRITE_ACCESS) != 0
+                    war_reason.get_or_insert(4);
+                    record_scope(entry_sync_before, entry_sync_after, &mut sync_before, &mut sync_after);
+                } else if (access_before & WRITE_ACCESS) != 0
                     || access_before == D3D12_BARRIER_ACCESS_COMMON.0
                 {
                     raw_reason.get_or_insert(4);
+                    record_scope(entry_sync_before, entry_sync_after, &mut sync_before, &mut sync_after);
                 }
             }
         } else {
             record_barrier_keep(5);
-            return BarrierNeed::WarOrUnknown;
+            return (BarrierNeed::WarOrUnknown, BarrierScope::ALL);
         }
     }
-    if let Some(reason) = raw_reason {
-        record_barrier_keep(reason);
-        BarrierNeed::RawOrWaw
+    let scope = if sync_before == 0 || sync_after == 0 {
+        BarrierScope::ALL
     } else {
-        BarrierNeed::None
+        BarrierScope {
+            sync_before,
+            sync_after,
+        }
+    };
+    if let Some(reason) = war_reason {
+        record_barrier_keep(reason);
+        (BarrierNeed::WarOrUnknown, scope)
+    } else if let Some(reason) = raw_reason {
+        record_barrier_keep(reason);
+        (BarrierNeed::RawOrWaw, scope)
+    } else {
+        (BarrierNeed::None, BarrierScope::ALL)
     }
+}
+
+/// Returns how [`barrier_groups`] must order `groups[0..count]` on the host.
+#[cfg(windows)]
+pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> BarrierNeed {
+    classify_barrier_groups(count, groups).0
 }
 
 /// Applies the classified barrier group requirement to `this`.
 #[cfg(windows)]
 pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed) {
+    barrier_groups_with_scope(this, count, need, BarrierScope::ALL);
+}
+
+#[cfg(windows)]
+fn barrier_groups_with_scope(this: This, count: u32, need: BarrierNeed, scope: BarrierScope) {
     if count == 0 {
         return;
     }
@@ -2517,7 +2646,33 @@ pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed
         list.clear_gpu_dirty();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
+            D3D12_BARRIER_SYNC, D3D12_BARRIER_TYPE_GLOBAL, D3D12_GLOBAL_BARRIER,
+            D3D12_RESOURCE_BARRIER, ID3D12GraphicsCommandList7,
+        };
+        use windows::core::Interface;
+        if let Some(host) = crate::host::host()
+            && enhanced_barriers_enabled(host)
+            && let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>()
+        {
+            let global = [D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(scope.sync_before as i32),
+                SyncAfter: D3D12_BARRIER_SYNC(scope.sync_after as i32),
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            }];
+            let group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: global.as_ptr(),
+                },
+            }];
+            // SAFETY: open command list7 with valid stack-allocated global barrier group.
+            unsafe { list7.Barrier(&group) };
+            return;
+        }
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
@@ -2535,12 +2690,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _ = (this, count, groups);
     #[cfg(windows)]
     if count > 0 {
-        let need = if barrier_filter() {
-            barrier_groups_need_uav(count, groups)
+        let (need, scope) = if barrier_filter() {
+            classify_barrier_groups(count, groups)
         } else {
-            BarrierNeed::WarOrUnknown
+            (BarrierNeed::WarOrUnknown, BarrierScope::ALL)
         };
-        barrier_groups_with_need(this, count, need);
+        barrier_groups_with_scope(this, count, need, scope);
     }
 }
 
@@ -3228,5 +3383,83 @@ mod tests {
         );
         assert_eq!(barrier_groups_need_uav(1, std::ptr::null()), BarrierNeed::WarOrUnknown);
         assert_eq!(barrier_groups_need_uav(0, std::ptr::null()), BarrierNeed::None);
+    }
+
+    #[test]
+    fn classify_barrier_groups_scopes_sync_and_validates_enhanced_global_barrier() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_SYNC_RAYTRACING, D3D12_BARRIER_TYPE_GLOBAL, D3D12_GLOBAL_BARRIER,
+            ID3D12GraphicsCommandList7,
+        };
+        use windows::core::Interface;
+
+        let glob_compute_ind = [
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+        ];
+        let g = [RawBarrierGroup {
+            ty: D3D12_BARRIER_TYPE_GLOBAL.0,
+            num_barriers: 1,
+            ptr: glob_compute_ind.as_ptr() as usize,
+        }];
+        let (need, scope) = classify_barrier_groups(1, g.as_ptr().cast());
+        assert_eq!(need, BarrierNeed::RawOrWaw);
+        assert_eq!(scope.sync_before, D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32);
+        assert_eq!(scope.sync_after, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32);
+
+        let glob_rt = [
+            D3D12_BARRIER_SYNC_RAYTRACING.0 as u32,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+        ];
+        let g_rt = [RawBarrierGroup {
+            ty: D3D12_BARRIER_TYPE_GLOBAL.0,
+            num_barriers: 1,
+            ptr: glob_rt.as_ptr() as usize,
+        }];
+        let (need_rt, scope_rt) = classify_barrier_groups(1, g_rt.as_ptr().cast());
+        assert_eq!(need_rt, BarrierNeed::RawOrWaw);
+        assert_eq!(scope_rt.sync_before, D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32);
+        assert_eq!(scope_rt.sync_after, D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32);
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if !enhanced_barriers_enabled(host) {
+            return;
+        }
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        if let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() {
+            let _ = host.log_messages();
+            let global = [D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(scope.sync_before as i32),
+                SyncAfter: D3D12_BARRIER_SYNC(
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0,
+                ),
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            }];
+            let group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: global.as_ptr(),
+                },
+            }];
+            // SAFETY: open list7 with valid global barrier.
+            unsafe { list7.Barrier(&group) };
+            list.close();
+            assert_eq!(host.log_messages(), None, "D3D12 rejected scoped global barrier");
+            host.execute(&[&list]);
+            list.reset();
+        }
     }
 }
