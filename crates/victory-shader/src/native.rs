@@ -176,12 +176,91 @@ pub struct NativeProgram {
     pub code: Vec<u8>,
 }
 
+/// FNV-1a (64-bit) of raw GFX10 bytes, matching `larp-shader` `by_hash::code_key`.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Applies targeted GFX10 code patches before PS export patching.
+///
+/// Currently patches daytime phone-screen emissive scaling (`909d7b7af414d9e0`,
+/// `PS_DeferredTextured`: `len=7040`, `fnv=0x9d88_3fda_e7bb_eed0`) from
+/// `1/L` to `max(1/L, L^1.5/512)` (adapted from `cicicitroen/pascal-gtx10`,
+/// GPL-3.0-or-later) so the phone UI remains readable in daylight while
+/// leaving evening/night (`L <= 12`) unchanged.
+fn patch_known_code(code: &mut [u8]) {
+    const PHONE_CODE_LEN: usize = 7040;
+    const PHONE_CODE_FNV: u64 = 0x9d88_3fda_e7bb_eed0;
+    if code.len() != PHONE_CODE_LEN || fnv1a_64(code) != PHONE_CODE_FNV {
+        return;
+    }
+    apply_phone_patches(code);
+}
+
+fn apply_phone_patches(code: &mut [u8]) {
+    const PHONE_PATCHES: &[(usize, usize, &[u32])] = &[
+        (
+            0x1638,
+            0x166c,
+            &[
+                0xF424_019C, // s_buffer_load_dwordx2 s[6:7], s[56:59], 0x0: L, 1/L
+                0xFA00_0000,
+                0x7E38_0284, // v_mov_b32 v28, 4
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x9009_8106, // s_lshr_b32 s9, s6, 1
+                0x8006_0906, // s_add_u32 s6, s6, s9
+                0x8086_FF06, // s_sub_u32 s6, s6, lit(0x24400000): L^1.5/512
+                0x2440_0000,
+                0x8506_0680, // s_cselect_b32 s6, 0, s6
+                0x8486_0706, // s_max_u32 s6, s6, s7
+                0x0E20_2606, // v_mul_legacy_f32 v16, s6, v19
+                0x0E22_2806, // v_mul_legacy_f32 v17, s6, v20
+                0x0E24_2C06, // v_mul_legacy_f32 v18, s6, v22
+            ],
+        ),
+        (
+            0x172c,
+            0x1734,
+            &[
+                0xF424_019C, // s_buffer_load_dwordx2 s[6:7], s[56:59], 0x0: L, 1/L
+                0xFA00_0000,
+            ],
+        ),
+        (
+            0x176c,
+            0x1798,
+            &[
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x9009_8106, // s_lshr_b32 s9, s6, 1
+                0x8006_0906, // s_add_u32 s6, s6, s9
+                0x8086_FF06, // s_sub_u32 s6, s6, lit(0x24400000): L^1.5/512
+                0x2440_0000,
+                0x8506_0680, // s_cselect_b32 s6, 0, s6
+                0x8486_0706, // s_max_u32 s6, s6, s7
+                0x0E26_2606, // v_mul_legacy_f32 v19, s6, v19
+                0x0E28_2806, // v_mul_legacy_f32 v20, s6, v20
+                0x0E2C_2C06, // v_mul_legacy_f32 v22, s6, v22
+                0x0E40_3B1B, // v_mul_legacy_f32 v32, v27, v29
+            ],
+        ),
+    ];
+    for &(from, to, words) in PHONE_PATCHES {
+        debug_assert_eq!((to - from) / 4, words.len());
+        for (at, word) in (from..to).step_by(4).zip(words.iter().copied()) {
+            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+}
+
 impl NativeProgram {
     /// The code with each render target's export patched for its full
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format).
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
+        patch_known_code(&mut code);
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;
@@ -1250,5 +1329,28 @@ mod tests {
         let mut bad_adler = good.clone();
         *bad_adler.last_mut().unwrap() ^= 1;
         assert!(unpack(&bad_adler).is_err());
+    }
+
+    #[test]
+    fn fnv1a_and_phone_daytime_code_patch_match_verified_sites() {
+        assert_eq!(fnv1a_64(b"hello"), 0xa430_d846_80aa_bd0b);
+
+        let unrelated = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 36,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::None,
+            code: vec![0xAA; 7040],
+        };
+        assert_eq!(unrelated.patched_code(), vec![0xAA; 7040]);
+
+        let mut patched = vec![0u8; 7040];
+        apply_phone_patches(&mut patched);
+        assert_eq!(&patched[0x1638..0x163c], &0xF424_019Cu32.to_le_bytes());
+        assert_eq!(&patched[0x172c..0x1730], &0xF424_019Cu32.to_le_bytes());
+        assert_eq!(&patched[0x176c..0x1770], &0xBF8C_C07Fu32.to_le_bytes());
+        assert_eq!(patched[0], 0);
     }
 }

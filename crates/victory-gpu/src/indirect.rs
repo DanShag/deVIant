@@ -3166,6 +3166,10 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         assert_eq!(table.place(1, 0, record), Some(0), "the same pair is reused");
         let other = batch::Record::MeshPair { groups: 8, vertices: 192 };
         assert_eq!(table.place(1, 0, other), Some(5 * u64::from(batch::SLOT)));
+        let corner = batch::Record::MeshCorner { vertices: 384 };
+        assert_eq!(corner.kind(), 13);
+        assert_eq!(table.place(1, 0, corner), Some(6 * u64::from(batch::SLOT)));
+        assert_eq!(table.place(1, 0, corner), Some(6 * u64::from(batch::SLOT)), "MeshCorner deduplicates");
         let mut sources = [empty_gpu; batch::SOURCES];
         sources[batch::SOURCES - 1] = source_gpu;
         batch::record(&pass, &card.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, sources, jobs_gpu);
@@ -3199,6 +3203,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             ([0, 1, 1], [384, 0, 0, 0]),
             ([0, 0, 0], [384, 0, 0, 0]),
             ([0, 1, 1], [192, 0, 0, 0]),
+            ([9, 1, 1], [384, 9, 0, 0]),
         ];
         // SAFETY: the list has completed. Each record has 32 mapped bytes.
         unsafe {
@@ -3207,9 +3212,9 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 assert_eq!(slot.cast::<[u32; 3]>().read_volatile(), dispatch);
                 assert_eq!(slot.add(4).cast::<[u32; 4]>().read_volatile(), draw);
             }
-            assert_eq!(budget.cast::<u32>().read_volatile(), 18 * 128);
+            assert_eq!(budget.cast::<u32>().read_volatile(), 36 * 128);
             assert_eq!(budget.cast::<u32>().add(5).read_volatile(), 2);
-            assert_eq!(budget.cast::<u32>().add(6).read_volatile(), 18);
+            assert_eq!(budget.cast::<u32>().add(6).read_volatile(), 36);
         }
         eprintln!("hardware produced matching dispatch and draw records");
     }

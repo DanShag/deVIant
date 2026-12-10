@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, MeshCorner, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -142,16 +142,46 @@ pub(crate) fn triangle_pixel(container: &[u8]) -> Result<Vec<u8>, String> {
     Ok(shader.dxil)
 }
 
+/// Single-pass corner vertex shader lowered from a mesh program, cached under
+/// its own key (`"mesh corner vs"`).
+pub(crate) fn corner_mesh(container: &[u8]) -> Result<MeshCorner, String> {
+    let translate =
+        |c: &[u8]| victory_shader::emit::translate_mesh_corner(c).map_err(|e| e.to_string());
+    match CACHE.get() {
+        Some(cache) => {
+            let mut key = blake3::Hasher::new();
+            key.update(&build());
+            key.update(b"mesh corner vs");
+            cached_with(
+                cache,
+                key.finalize().as_bytes(),
+                container,
+                "mesh_corner.dxil",
+                translate,
+                encode_corner,
+                decode_corner,
+            )
+        }
+        None => translate(container),
+    }
+}
+
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
+struct Translate<F, E> {
+    id: &'static str,
     translate: F,
+    encode: E,
     ran: AtomicBool,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl<T, F, E> Converter for Translate<F, E>
+where
+    F: Fn(&[u8]) -> Result<T, String> + Send + Sync,
+    E: Fn(&T) -> Vec<u8> + Send + Sync,
+{
     fn id(&self) -> &'static str {
-        "shader.dxil"
+        self.id
     }
     fn version(&self) -> u32 {
         // The build fingerprint in the input does the versioning.
@@ -160,7 +190,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader))
+        Ok((self.encode)(&shader))
     }
 }
 
@@ -170,16 +200,30 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    cached_with(cache, build, container, "shader.dxil", translate, encode, decode)
+}
+
+fn cached_with<T>(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    id: &'static str,
+    translate: impl Fn(&[u8]) -> Result<T, String> + Send + Sync,
+    encode_fn: impl Fn(&T) -> Vec<u8> + Send + Sync,
+    decode_fn: impl Fn(&[u8]) -> Option<T>,
+) -> Result<T, String> {
     let input = [&build[..], container].concat();
     let converter = Translate {
+        id,
         translate,
+        encode: encode_fn,
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode_fn(&b)) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
             } else {
@@ -194,6 +238,29 @@ fn cached(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
+}
+
+const CORNER_MAGIC: &[u8; 4] = b"VMC1";
+
+fn encode_corner(m: &MeshCorner) -> Vec<u8> {
+    let mut out = CORNER_MAGIC.to_vec();
+    out.extend_from_slice(&m.vertices_per_group.to_le_bytes());
+    out.extend_from_slice(&encode(&m.vertex));
+    out
+}
+
+fn decode_corner(bytes: &[u8]) -> Option<MeshCorner> {
+    let (magic, rest) = bytes.split_at_checked(4)?;
+    if magic != CORNER_MAGIC {
+        return None;
+    }
+    let (verts, rest) = rest.split_at_checked(4)?;
+    let vertices_per_group = u32::from_le_bytes(verts.try_into().ok()?);
+    let vertex = decode(rest)?;
+    Some(MeshCorner {
+        vertex,
+        vertices_per_group,
+    })
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -454,5 +521,42 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    #[test]
+    fn corner_entries_round_trip_and_cache() {
+        let mc = MeshCorner {
+            vertex: HostShader {
+                stage: HwStage::Vs,
+                ..shader()
+            },
+            vertices_per_group: 96,
+        };
+        let bytes = encode_corner(&mc);
+        let decoded = decode_corner(&bytes).unwrap();
+        assert_eq!(decoded.vertices_per_group, 96);
+        assert_eq!(decoded.vertex, mc.vertex);
+        assert!(decode_corner(&bytes[..bytes.len() - 1]).is_none());
+        assert!(decode_corner(b"VMC0").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let runs = AtomicU64::new(0);
+        let make = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(MeshCorner {
+                vertex: HostShader {
+                    stage: HwStage::Vs,
+                    ..shader()
+                },
+                vertices_per_group: 96,
+            })
+        };
+        let key = [9u8; 32];
+        let first = cached_with(&cache, &key, b"ms", "mesh_corner.dxil", make, encode_corner, decode_corner).unwrap();
+        let second = cached_with(&cache, &key, b"ms", "mesh_corner.dxil", make, encode_corner, decode_corner).unwrap();
+        assert_eq!(first.vertices_per_group, second.vertices_per_group);
+        assert_eq!(first.vertex, second.vertex);
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
     }
 }

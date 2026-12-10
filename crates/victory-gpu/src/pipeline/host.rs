@@ -395,6 +395,8 @@ pub(crate) struct HostPipeline {
     /// This geometry stage supplies the pixel shader's triangle inputs.
     pub(crate) triangle_inputs: bool,
     pub(crate) mesh_draw: Option<Box<MeshDraw>>,
+    /// Non-zero when a mesh shader was lowered directly into a single-pass corner VS.
+    pub(crate) mesh_corner_vertices: u32,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -532,11 +534,19 @@ impl HostPipeline {
             stages
         };
         if let Some(mesh) = mesh && !host()?.mesh_shaders() {
+            let host = host()?;
+            let g = g?;
+            if corner_mesh_enabled() {
+                match corner_mesh_pipeline(host, mesh, find("pixel"), g) {
+                    Ok(p) => return Some(p),
+                    Err(e) => tracing::info!(?shaders, reason = %e, "corner mesh fell back to expanded"),
+                }
+            }
             static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_MESH_EXPANSION").is_none_or(|v| v != "0")) {
                 return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
             }
-            return match expanded_mesh_pipeline(host()?, mesh, find("pixel"), g?) {
+            return match expanded_mesh_pipeline(host, mesh, find("pixel"), g) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(?shaders, error = %e, "host expanded mesh pipeline refused");
@@ -596,6 +606,7 @@ impl HostPipeline {
                 rects: false,
                 triangle_inputs: false,
                 mesh_draw: None,
+                mesh_corner_vertices: 0,
                 state: String::new(),
             });
         }
@@ -651,6 +662,7 @@ impl HostPipeline {
                 rects: false,
                 triangle_inputs: false,
                 mesh_draw: None,
+                mesh_corner_vertices: 0,
                 state: String::new(),
             });
         }
@@ -770,6 +782,7 @@ impl HostPipeline {
             rects: rectangles && geometry.is_some(),
             triangle_inputs: triangle,
             mesh_draw: None,
+            mesh_corner_vertices: 0,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -975,13 +988,124 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
+fn corner_mesh_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_MESH_CORNER").is_none_or(|v| v != "0"))
+}
+
+fn mesh_pixel_and_gs<'a>(
+    host: &crate::host::Host,
+    vertex_dxil: &[u8],
+    pixel: Option<&'a Arc<Shader>>,
+) -> Result<(&'a [u8], Option<Vec<u8>>), String> {
+    use victory_shader::emit::{needs_barycentrics, triangle_inputs_gs};
+    let ps = match pixel {
+        Some(ps) => &ps.translated().ok_or("mesh pixel shader did not translate")?.host.dxil[..],
+        None => &[],
+    };
+    if host.triangle_inputs && needs_barycentrics(ps) {
+        let ps = pixel.ok_or("no pixel shader")?.triangle_pixel()?;
+        let gs = triangle_inputs_gs(vertex_dxil, ps)
+            .map_err(|e| e.to_string())?
+            .ok_or("mesh pixel shader did not declare its corner inputs")?;
+        Ok((ps, Some(gs)))
+    } else {
+        Ok((ps, None))
+    }
+}
+
+fn mesh_graphics_pso(
+    host: &crate::host::Host,
+    (root, root_blob): (&ID3D12RootSignature, &[u8]),
+    kind: &str,
+    (vs, ps, gs): (&[u8], &[u8], Option<&[u8]>),
+    g: &GraphicsState,
+) -> Result<(ID3D12PipelineState, String), String> {
+    let mut desc = graphics_desc(g, root, bytecode(vs), bytecode(ps), gs);
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.InputLayout = D3D12_INPUT_LAYOUT_DESC::default();
+    desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+    let state = g.describe();
+    let name = super::library::name(kind, root_blob, &[vs, ps, gs.unwrap_or(&[])], &state);
+    let pso = if g.depth_bounds && host.depth_bounds() {
+        graphics_depth_bounds_pipeline(&host.device, root, &desc, g.depth1(), &name)
+    } else {
+        super::library::pipeline(
+            &name,
+            // SAFETY: the description points at live data.
+            |library, name| unsafe { library.LoadGraphicsPipeline(name, &desc) },
+            // SAFETY: as above.
+            || unsafe { host.device.CreateGraphicsPipelineState(&desc) },
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    Ok((pso, state))
+}
+
+fn corner_mesh_pipeline(
+    host: &crate::host::Host,
+    mesh: &Arc<Shader>,
+    pixel: Option<&Arc<Shader>>,
+    g: &GraphicsState,
+) -> Result<HostPipeline, String> {
+    let original = &mesh.translated().ok_or("mesh shader did not translate")?.host;
+    let m = mesh.corner_mesh()?;
+    if m.vertices_per_group == 0 {
+        return Err("corner mesh has zero vertices per group".into());
+    }
+    if original.user_data != m.vertex.user_data
+        || original.static_samplers != m.vertex.static_samplers
+        || original.root_cbvs != m.vertex.root_cbvs
+        || original.root_srvs != m.vertex.root_srvs
+        || original.root_uavs != m.vertex.root_uavs
+    {
+        return Err("corner mesh vertex changed the title's mesh bindings".into());
+    }
+    let (ps, gs) = mesh_pixel_and_gs(host, &m.vertex.dxil, pixel)?;
+    let mut root_stages = vec![(mesh, D3D12_SHADER_VISIBILITY_VERTEX)];
+    root_stages.extend(pixel.map(|p| (p, D3D12_SHADER_VISIBILITY_PIXEL)));
+    let (root, root_blob, stages, _) =
+        pipeline_root(host, &root_stages, false, None).ok_or("corner mesh graphics root refused")?;
+    let (pso, state) = mesh_graphics_pso(
+        host,
+        (&root, &root_blob),
+        "corner mesh graphics",
+        (&m.vertex.dxil, ps, gs.as_deref()),
+        g,
+    )?;
+    let label = format!("corner {mesh:?} {pixel:?}");
+    tracing::info!(
+        ?mesh,
+        ?pixel,
+        vertices_per_group = m.vertices_per_group,
+        triangle_inputs = gs.is_some(),
+        "host corner mesh pipeline"
+    );
+    crate::host::name(&pso, || label.clone());
+    Ok(HostPipeline {
+        compute: false,
+        mesh: true,
+        pso,
+        root,
+        stages,
+        slots: 0,
+        inputs: Vec::new(),
+        rects: false,
+        triangle_inputs: false,
+        mesh_draw: None,
+        mesh_corner_vertices: m.vertices_per_group,
+        name: label,
+        state,
+    })
+}
+
 fn expanded_mesh_pipeline(
     host: &crate::host::Host,
     mesh: &Arc<Shader>,
     pixel: Option<&Arc<Shader>>,
     g: &GraphicsState,
 ) -> Result<HostPipeline, String> {
-    use victory_shader::emit::{SLOT_MESH_DATA, needs_barycentrics, triangle_inputs_gs};
+    use victory_shader::emit::SLOT_MESH_DATA;
     let original = &mesh.translated().ok_or("mesh shader did not translate")?.host;
     let m = mesh.expanded_mesh()?;
     if original.user_data != m.compute.user_data
@@ -1008,36 +1132,18 @@ fn expanded_mesh_pipeline(
         || unsafe { host.device.CreateComputePipelineState(&cs_desc) })
         .map_err(|e| e.to_string())?;
 
-    let ps = match pixel {
-        Some(ps) => &ps.translated().ok_or("mesh pixel shader did not translate")?.host.dxil[..],
-        None => &[],
-    };
-    let (ps, gs) = if host.triangle_inputs && needs_barycentrics(ps) {
-        let ps = pixel.ok_or("no pixel shader")?.triangle_pixel()?;
-        let gs = triangle_inputs_gs(&m.vertex.dxil, ps).map_err(|e| e.to_string())?
-            .ok_or("mesh pixel shader did not declare its corner inputs")?;
-        (ps, Some(gs))
-    } else {
-        (ps, None)
-    };
+    let (ps, gs) = mesh_pixel_and_gs(host, &m.vertex.dxil, pixel)?;
     let raster_stages: Vec<_> = pixel.into_iter().map(|p| (p, D3D12_SHADER_VISIBILITY_PIXEL)).collect();
     let (root, root_blob, stages, srv) = pipeline_root(host, &raster_stages, false,
         Some((D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_SHADER_VISIBILITY_VERTEX)))
         .ok_or("mesh expansion graphics root refused")?;
-    let mut desc = graphics_desc(g, &root, bytecode(&m.vertex.dxil), bytecode(ps), gs.as_deref());
-    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    desc.InputLayout = D3D12_INPUT_LAYOUT_DESC::default();
-    desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
-    let state = g.describe();
-    let name = super::library::name("expanded mesh graphics", &root_blob,
-        &[&m.vertex.dxil, ps, gs.as_deref().unwrap_or(&[])], &state);
-    let pso = if g.depth_bounds && host.depth_bounds() {
-        graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
-    } else {
-        super::library::pipeline(&name,
-            |library, name| unsafe { library.LoadGraphicsPipeline(name, &desc) },
-            || unsafe { host.device.CreateGraphicsPipelineState(&desc) })
-    }.map_err(|e| e.to_string())?;
+    let (pso, state) = mesh_graphics_pso(
+        host,
+        (&root, &root_blob),
+        "expanded mesh graphics",
+        (&m.vertex.dxil, ps, gs.as_deref()),
+        g,
+    )?;
     let label = format!("expanded {mesh:?} {pixel:?}");
     tracing::info!(?mesh, ?pixel, group_bytes = m.bytes_per_group, "host expanded mesh pipeline");
     let (indirect_dispatch, indirect_draw) =
@@ -1045,11 +1151,13 @@ fn expanded_mesh_pipeline(
     let expansion = HostPipeline {
         compute: true, mesh: false, pso: cs, root: cs_root, stages: cs_stages,
         slots: 0, inputs: Vec::new(), rects: false, triangle_inputs: false, mesh_draw: None,
+        mesh_corner_vertices: 0,
         name: format!("expand {mesh:?}"), state: String::new(),
     };
     Ok(HostPipeline {
         compute: false, mesh: true, pso, root, stages, slots: 0, inputs: Vec::new(),
         rects: false, triangle_inputs: false, name: label, state,
+        mesh_corner_vertices: 0,
         mesh_draw: Some(Box::new(MeshDraw {
             expansion, uav, srv, group_bytes: m.bytes_per_group, group_vertices: m.vertices_per_group,
             indirect_dispatch, indirect_draw,

@@ -120,6 +120,26 @@ pub(super) fn expand_mesh(parts: &Parts, layout: super::mesh_expand::Layout) -> 
     lower_as(parts, false, Some(layout))
 }
 
+pub(super) fn corner_mesh(parts: &Parts, layout: super::mesh_expand::Layout) -> Result<Lowered, ShaderError> {
+    let opt = super::shader_opt();
+    let mut bad = HashMap::new();
+    loop {
+        let lower = Lower::new(parts, &bad, opt);
+        match lower.run_corner_mesh(layout) {
+            Ok(l) => return Ok(l),
+            Err(Stop::Retry(v, why)) => {
+                if bad.insert(v, why).is_some() {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "a phi that does not settle",
+                    });
+                }
+            }
+            Err(Stop::Fail(e)) => return Err(e),
+        }
+    }
+}
+
 fn lower_as(parts: &Parts, counted: bool, expansion: Option<super::mesh_expand::Layout>) -> Result<Lowered, ShaderError> {
     lower_with_opt(parts, counted, expansion, super::shader_opt())
 }
@@ -280,6 +300,12 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+#[derive(Clone, Copy)]
+enum CornerPass {
+    Prim { group: V, mid_block: usize },
+    Vert { group: V, degenerate: usize },
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -355,6 +381,15 @@ struct Lower<'a> {
     flat: Option<V>,
     expansion: Option<super::mesh_expand::Layout>,
     expansion_base: Option<V>,
+    /// Single-pass corner vertex shader lowering pass state.
+    corner: Option<CornerPass>,
+    corner_prim_cur: Option<V>,
+    corner_prim_out: Vec<Option<V>>,
+    corner_prim_phi: Vec<Option<V>>,
+    corner_mid_in: Vec<(V, usize)>,
+    corner_pos_cur: Option<V>,
+    corner_pos_out: Vec<Option<V>>,
+    corner_pos_phi: Vec<Option<V>>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -1825,6 +1860,14 @@ impl<'a> Lower<'a> {
             flat: None,
             expansion: None,
             expansion_base: None,
+            corner: None,
+            corner_prim_cur: None,
+            corner_prim_out: vec![None; p.blocks.len()],
+            corner_prim_phi: vec![None; p.blocks.len()],
+            corner_mid_in: Vec::new(),
+            corner_pos_cur: None,
+            corner_pos_out: vec![None; p.blocks.len()],
+            corner_pos_phi: vec![None; p.blocks.len()],
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2582,6 +2625,370 @@ impl<'a> Lower<'a> {
         })
     }
 
+    fn reset_corner_pass(&mut self) {
+        let blocks = self.x.p.blocks.len();
+        self.vals.clear();
+        self.floats.clear();
+        self.block = vec![None; blocks];
+        self.cur = 0;
+        self.suppress_guard = false;
+        self.guard_head = None;
+        self.bools.clear();
+        self.lane_bits.clear();
+        self.mask_phis.clear();
+        self.pending_masks.clear();
+        self.data_phis.clear();
+        self.read_phis.clear();
+        self.handles.clear();
+        self.strides.clear();
+        self.edges.clear();
+        self.exported = vec![false; blocks];
+        self.tail = vec![None; blocks];
+        self.root_copy = None;
+        self.page_there = None;
+        self.src0 = None;
+        self.flat = None;
+        self.clane = None;
+        self.pair = None;
+        self.wave_base = None;
+        self.ballots.clear();
+        self.balloting.clear();
+        self.counters.clear();
+        self.abort = None;
+    }
+
+    fn lower_corner_blocks(&mut self, order: &[usize]) -> Result<(), Stop> {
+        let p = self.x.p;
+        let culled = self.s.m.i32(super::mesh_expand::CULLED);
+        let no_bit = self.s.m.bool(false);
+        for &b in order {
+            self.cur = self.block[b].expect("reachable");
+            self.cur_ir = b;
+            let preds: Vec<usize> = p.blocks[b]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| self.block[q].is_some())
+                .collect();
+            self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            let header = self.counters.contains_key(&b);
+            match self.corner {
+                Some(CornerPass::Prim { .. }) => {
+                    self.corner_prim_cur = if b == order[0] && !header {
+                        Some(culled)
+                    } else if preds.len() == 1 && !header && self.corner_prim_out[preds[0]].is_some() {
+                        self.corner_prim_out[preds[0]]
+                    } else {
+                        let phi = self.s.m.phi(self.cur, self.s.t.i32);
+                        self.corner_prim_phi[b] = Some(phi);
+                        Some(phi)
+                    };
+                }
+                Some(CornerPass::Vert { .. }) => {
+                    self.corner_pos_cur = if b == order[0] && !header {
+                        Some(no_bit)
+                    } else if preds.len() == 1 && !header && self.corner_pos_out[preds[0]].is_some() {
+                        self.corner_pos_out[preds[0]]
+                    } else {
+                        let phi = self.s.m.phi(self.cur, self.s.t.i1);
+                        self.corner_pos_phi[b] = Some(phi);
+                        Some(phi)
+                    };
+                }
+                None => {}
+            }
+            for (i, phi) in p.blocks[b].phis.iter().enumerate() {
+                let val = match phi.reg {
+                    Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
+                    _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
+                    Reg::Scc => {
+                        let v = self.s.m.phi(self.cur, self.s.t.i1);
+                        self.data_phis.push((v, b, i));
+                        Val::Bit(v)
+                    }
+                    _ => {
+                        let v = self.s.m.phi(self.cur, self.s.t.i32);
+                        self.data_phis.push((v, b, i));
+                        Val::I32(v)
+                    }
+                };
+                self.vals.insert(phi.value, val);
+            }
+            if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
+                self.lds_meeting();
+            }
+            let mut i = 0;
+            while i < p.blocks[b].insts.len() {
+                if let Some(end) = self.guarded_run_end(b, i) {
+                    self.lower_guarded_run(b, i, end)?;
+                    i = end;
+                    continue;
+                }
+                self.inst(b, i)?;
+                if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
+                    for j in i + 1..end {
+                        self.section_inst(b, j, i);
+                    }
+                    i = end;
+                    continue;
+                }
+                i += 1;
+            }
+            self.mask_ok = self.mask_data == MaskData::Console;
+            if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
+                self.lds_meeting();
+            }
+            match self.corner {
+                Some(CornerPass::Prim { .. }) => self.corner_prim_out[b] = self.corner_prim_cur,
+                Some(CornerPass::Vert { .. }) => self.corner_pos_out[b] = self.corner_pos_cur,
+                None => {}
+            }
+            self.tail[b] = Some(self.cur);
+            self.exit(b)?;
+        }
+        self.fill_phis()?;
+        Ok(())
+    }
+
+    fn run_corner_mesh(mut self, layout: super::mesh_expand::Layout) -> Result<Lowered, Stop> {
+        let p = self.x.p;
+        let threads = self
+            .s
+            .threads
+            .ok_or_else(|| unsupported(0, "corner mesh without thread count"))?[0];
+        self.s.inputs.clear();
+        for (row, (name, kind)) in [("SV_VertexID", 1), ("SV_InstanceID", 2)]
+            .into_iter()
+            .enumerate()
+        {
+            self.s.inputs.push(SigElement {
+                name: name.into(),
+                index: 0,
+                kind,
+                comp: 5,
+                interp: 0,
+                row: Some(row as u32),
+                col: 0,
+                cols: 1,
+                usage: 1,
+                half: false,
+            });
+        }
+        let top_entry = self.s.entry;
+        let zero = self.s.m.i32(0);
+        let zero_i8 = self.s.m.i8(0);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let vid = self.s.op(
+            top_entry,
+            "loadInput.i32",
+            Attr::ReadNone,
+            self.s.t.i32,
+            4,
+            &[zero, zero, zero_i8, undef],
+        );
+        let one = self.s.m.i32(1);
+        let group = self.s.op(
+            top_entry,
+            "loadInput.i32",
+            Attr::ReadNone,
+            self.s.t.i32,
+            4,
+            &[one, zero, zero_i8, undef],
+        );
+        let three = self.s.m.i32(3);
+        let prim = self.s.m.bin(top_entry, Bin::UDiv, vid, three);
+        let corner = self.s.m.bin(top_entry, Bin::URem, vid, three);
+
+        let pass_a_entry = self.s.m.new_block();
+        let mid_block = self.s.m.new_block();
+        let pass_b_prep = self.s.m.new_block();
+        let pass_b_entry = self.s.m.new_block();
+        let emit_degenerate = self.s.m.new_block();
+
+        let term_top = if layout.primitives > threads {
+            let lim = self.s.m.i32(threads);
+            let ok = self.s.m.cmp(top_entry, pred::IULT, prim, lim);
+            Term::CondBr(ok, pass_a_entry, emit_degenerate)
+        } else {
+            Term::Br(pass_a_entry)
+        };
+        self.s.m.terminate(top_entry, term_top);
+
+        self.find_coherent();
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        for (n, &b) in order.iter().enumerate() {
+            self.rpo[b] = n;
+        }
+        self.find_sections();
+
+        // Pass A: evaluate primitive indices alone (DCE drops vertex work).
+        self.corner = Some(CornerPass::Prim { group, mid_block });
+        for (n, &b) in order.iter().enumerate() {
+            self.block[b] = Some(if n == 0 {
+                pass_a_entry
+            } else {
+                self.s.m.new_block()
+            });
+        }
+        for &b in &order {
+            let header = p.blocks[b]
+                .preds
+                .iter()
+                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
+            if header {
+                let blk = self.block[b].expect("reachable");
+                let phi = self.s.m.phi(blk, self.s.t.i32);
+                self.counters.insert(b, (phi, Vec::new()));
+            }
+        }
+        if self.counters.contains_key(&order[0]) {
+            self.enter_loop(order[0], order[0], top_entry);
+        }
+        self.flat = Some(prim);
+        self.cur = pass_a_entry;
+        self.inputs()?;
+        self.lower_corner_blocks(&order)?;
+        let culled = self.s.m.i32(super::mesh_expand::CULLED);
+        for b in 0..p.blocks.len() {
+            if let Some(phi) = self.corner_prim_phi[b] {
+                let mut incoming = Vec::new();
+                if b == order[0] {
+                    incoming.push((culled, top_entry));
+                }
+                for &q in &p.blocks[b].preds {
+                    let Some(qb) = self.tail[q] else { continue };
+                    let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                    incoming.push((self.corner_prim_out[q].unwrap_or(culled), qb));
+                }
+                self.s.m.set_phi(phi, incoming);
+            }
+        }
+
+        let packed = if self.corner_mid_in.is_empty() {
+            culled
+        } else if self.corner_mid_in.len() == 1 {
+            self.corner_mid_in[0].0
+        } else {
+            let phi = self.s.m.phi(mid_block, self.s.t.i32);
+            self.s
+                .m
+                .set_phi(phi, std::mem::take(&mut self.corner_mid_in));
+            phi
+        };
+        let prim_ok = self.s.m.cmp(mid_block, pred::SGE, packed, zero);
+        self.s
+            .m
+            .terminate(mid_block, Term::CondBr(prim_ok, pass_b_prep, emit_degenerate));
+
+        // Select this triangle corner's vertex index.
+        let mask9 = self.s.m.i32(0x1ff);
+        let i0 = self.s.m.bin(pass_b_prep, Bin::And, packed, mask9);
+        let s10 = self.s.m.i32(10);
+        let i1 = self.s.m.bin(pass_b_prep, Bin::LShr, packed, s10);
+        let i1 = self.s.m.bin(pass_b_prep, Bin::And, i1, mask9);
+        let s20 = self.s.m.i32(20);
+        let i2 = self.s.m.bin(pass_b_prep, Bin::LShr, packed, s20);
+        let i2 = self.s.m.bin(pass_b_prep, Bin::And, i2, mask9);
+        let is_c1 = self.s.m.cmp(pass_b_prep, pred::EQ, corner, one);
+        let two = self.s.m.i32(2);
+        let is_c2 = self.s.m.cmp(pass_b_prep, pred::EQ, corner, two);
+        let i01 = self.s.m.select(pass_b_prep, is_c1, i1, i0);
+        let v_idx = self.s.m.select(pass_b_prep, is_c2, i2, i01);
+        self.s.m.terminate(pass_b_prep, Term::Br(pass_b_entry));
+
+        // Pass B: evaluate the mesh program as a vertex shader for `v_idx`.
+        self.reset_corner_pass();
+        self.corner = Some(CornerPass::Vert {
+            group,
+            degenerate: emit_degenerate,
+        });
+        for (n, &b) in order.iter().enumerate() {
+            self.block[b] = Some(if n == 0 {
+                pass_b_entry
+            } else {
+                self.s.m.new_block()
+            });
+        }
+        for &b in &order {
+            let header = p.blocks[b]
+                .preds
+                .iter()
+                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
+            if header {
+                let blk = self.block[b].expect("reachable");
+                let phi = self.s.m.phi(blk, self.s.t.i32);
+                self.counters.insert(b, (phi, Vec::new()));
+            }
+        }
+        if self.counters.contains_key(&order[0]) {
+            self.enter_loop(order[0], order[0], pass_b_prep);
+        }
+        self.flat = Some(v_idx);
+        self.cur = pass_b_entry;
+        self.inputs()?;
+        self.lower_corner_blocks(&order)?;
+        let no_bit = self.s.m.bool(false);
+        for b in 0..p.blocks.len() {
+            if let Some(phi) = self.corner_pos_phi[b] {
+                let mut incoming = Vec::new();
+                if b == order[0] {
+                    incoming.push((no_bit, pass_b_prep));
+                }
+                for &q in &p.blocks[b].preds {
+                    let Some(qb) = self.tail[q] else { continue };
+                    let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                    incoming.push((self.corner_pos_out[q].unwrap_or(no_bit), qb));
+                }
+                self.s.m.set_phi(phi, incoming);
+            }
+        }
+
+        if self.writes_uavs
+            || !self.s.root_uavs.is_empty()
+            || self.s.lds_dwords != 0
+            || (self.s.flags & flags::WAVE_OPS) != 0
+        {
+            return Err(unsupported(0, "side effects or wave ops in corner mesh"));
+        }
+
+        let user_data = self.user_reads.values().copied().collect();
+        self.s.samplers = self.samplers.len() as u32;
+        let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let cmp_samplers = self.s.cmp_samplers;
+        let wave_size = self.s.wave_size;
+        self.s.mesh = None;
+        self.s.threads = None;
+        self.s.prims.clear();
+        super::mesh_expand::emit_degenerate_outputs(&mut self.s, emit_degenerate);
+        self.s.m.terminate(emit_degenerate, Term::Ret);
+        #[cfg(test)]
+        let nonuniform_handles = self.s.nonuniform_handles;
+        #[cfg(test)]
+        let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
+        #[cfg(test)]
+        let (dxil, census) = self.s.finish_with_census();
+        #[cfg(not(test))]
+        let dxil = self.s.finish();
+        Ok(Lowered {
+            wave_size,
+            cmp_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            #[cfg(test)]
+            nonuniform_handles,
+            #[cfg(test)]
+            wave_ops,
+            #[cfg(test)]
+            census,
+            dxil,
+            user_data,
+            samplers: self.samplers,
+        })
+    }
+
     fn exported_out(&self, b: usize) -> bool {
         self.exported[b] || self.has_done_export(b)
     }
@@ -2680,11 +3087,24 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
-            Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
+            Input::GroupId(c) => {
+                if let Some(CornerPass::Prim { group, .. } | CornerPass::Vert { group, .. }) =
+                    self.corner
+                {
+                    return Val::I32(if c == 0 { group } else { self.s.m.i32(0) });
+                }
+                return self.compute_id("groupId.i32", 94, c);
+            }
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
-                let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
-                    unreachable!()
+                let g = match self.corner {
+                    Some(CornerPass::Prim { group, .. } | CornerPass::Vert { group, .. }) => group,
+                    None => {
+                        let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+                            unreachable!()
+                        };
+                        g
+                    }
                 };
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
@@ -2693,10 +3113,15 @@ impl<'a> Lower<'a> {
                 // shortcut: only the wave index (bits 24-27) is set; the
                 // console's other bits (lane counts) are read by no program.
                 let f = self.mesh_thread();
+                let block = if self.corner.is_some() {
+                    self.cur
+                } else {
+                    self.s.entry
+                };
                 let shift = self.s.m.i32(self.wave().trailing_zeros());
-                let w = self.s.m.bin(self.s.entry, Bin::LShr, f, shift);
+                let w = self.s.m.bin(block, Bin::LShr, f, shift);
                 let k24 = self.s.m.i32(24);
-                return Val::I32(self.s.m.bin(self.s.entry, Bin::Shl, w, k24));
+                return Val::I32(self.s.m.bin(block, Bin::Shl, w, k24));
             }
             _ => return Val::Missing("a pixel system input"),
         };
@@ -4861,6 +5286,13 @@ impl<'a> Lower<'a> {
     /// plus the lane index. (A bijection while each host wave holds a
     /// wave-aligned run of flat ids, as the console's waves do.)
     fn thread_id(&mut self, c: u8) -> Val {
+        if self.corner.is_some() {
+            return Val::I32(if c == 0 {
+                self.mesh_thread()
+            } else {
+                self.s.m.i32(0)
+            });
+        }
         if !self.console_lanes {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
@@ -5053,8 +5485,13 @@ impl<'a> Lower<'a> {
             // The console's lane: mesh code reads no other lanes, so host
             // waves need not match the console's.
             let f = self.mesh_thread();
+            let block = if self.corner.is_some() {
+                self.cur
+            } else {
+                self.s.entry
+            };
             let m = self.s.m.i32(self.wave() - 1);
-            return self.s.m.bin(self.s.entry, Bin::And, f, m);
+            return self.s.m.bin(block, Bin::And, f, m);
         }
         self.s.op(
             self.cur,
@@ -5699,7 +6136,11 @@ impl<'a> Lower<'a> {
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
-            Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
+            Fields::Sopp { .. }
+                if name == "s_barrier" && (self.no_barrier.contains(&b) || self.corner.is_some()) =>
+            {
+                Ok(())
+            }
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
@@ -7136,7 +7577,7 @@ impl<'a> Lower<'a> {
                 let writes = |i: &Inst| i.writes.iter().any(|w| w.1 == value && matches!(w.0, Reg::V(_)));
                 self.x.p.blocks[b].insts.iter().any(writes)
             });
-            if per_lane {
+            if per_lane && self.corner.is_none() {
                 self.s.flags |= flags::WAVE_OPS;
                 let i32t = self.s.t.i32;
                 let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d]);
@@ -9308,6 +9749,13 @@ impl<'a> Lower<'a> {
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
                 int(self, r)
+            }
+            "v_readfirstlane_b32" if self.corner.is_some() => {
+                // Single-pass corner vertex shader evaluates per corner across
+                // unrelated triangles; scalarized address/count values depend
+                // only on this group and lane's inputs.
+                let a = s(self, 0)?;
+                int(self, a)
             }
             "v_readfirstlane_b32"
                 if inst
@@ -12655,7 +13103,13 @@ impl<'a> Lower<'a> {
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
         }
         if mesh && e.target == Target::Primitive {
-            return self.emit_indices(e, guard);
+            return match self.corner {
+                Some(CornerPass::Vert { .. }) => Ok(()),
+                _ => self.emit_indices(e, guard),
+            };
+        }
+        if matches!(self.corner, Some(CornerPass::Prim { .. })) {
+            return Ok(());
         }
         let param_row = |usage: Usage, row: u8| match usage {
             // The 2020 compiler leaves a mesh program's first entry zeroed
@@ -12785,8 +13239,23 @@ impl<'a> Lower<'a> {
         {
             return Err("a 16-bit output the stage data does not mark");
         }
+        let corner_vert = matches!(self.corner, Some(CornerPass::Vert { .. }));
+        if corner_vert && primitive {
+            return Err("primitive attributes in corner mesh");
+        }
         // A mesh lane writes its own vertex or primitive, where it exports.
-        let at = if mesh {
+        let at = if mesh && corner_vert {
+            if e.target == Target::Position(0) && !stores.is_empty() {
+                let prev = self.corner_pos_cur.expect("corner pos");
+                let cur = self.cur;
+                let updated = match guard {
+                    Some(g) => self.s.m.bin(cur, Bin::Or, prev, g),
+                    None => self.s.m.bool(true),
+                };
+                self.corner_pos_cur = Some(updated);
+            }
+            self.begin_guarded(guard)
+        } else if mesh {
             let flat = self.mesh_thread();
             let limit = if let Some(m) = self.s.mesh {
                 if primitive {
@@ -12812,7 +13281,7 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let (name, opcode) = match (mesh, primitive) {
+        let (name, opcode) = match (mesh && !corner_vert, primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
@@ -12885,7 +13354,7 @@ impl<'a> Lower<'a> {
                 self.s.m.i8(col),
                 x,
             ];
-            if mesh {
+            if mesh && !corner_vert {
                 args.push(self.mesh_thread());
             }
             let void = self.s.t.void;
@@ -12930,10 +13399,14 @@ impl<'a> Lower<'a> {
     /// which is no part of the index. Bit 31 culls it (all indices 0: no
     /// area).
     fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
+        if matches!(self.corner, Some(CornerPass::Vert { .. })) {
+            return Ok(());
+        }
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
+        let corner_prim = matches!(self.corner, Some(CornerPass::Prim { .. }));
+        let guard = if !corner_prim && let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
@@ -12948,6 +13421,38 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        if corner_prim {
+            let c = self.cur;
+            let z = self.s.m.i32(0);
+            let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+            if let Some(m) = self.s.mesh {
+                let threads = self.s.threads.map_or(u32::MAX, |t| t[0]);
+                let lim_p = m.max_primitives.min(threads);
+                if m.max_primitives > threads {
+                    let lp = self.s.m.i32(lim_p);
+                    let past_p = self.s.m.cmp(c, pred::IUGE, flat, lp);
+                    culled = self.s.m.bin(c, Bin::Or, culled, past_p);
+                }
+                let lim_v = m.max_vertices.min(threads);
+                let lv = self.s.m.i32(lim_v);
+                for k in 0..3 {
+                    let (shift, mask) = (self.s.m.i32(10 * k), self.s.m.i32(0x1FF));
+                    let i = self.s.m.bin(c, Bin::LShr, x, shift);
+                    let i = self.s.m.bin(c, Bin::And, i, mask);
+                    let past_v = self.s.m.cmp(c, pred::IUGE, i, lv);
+                    culled = self.s.m.bin(c, Bin::Or, culled, past_v);
+                }
+            }
+            let invalid = self.s.m.i32(super::mesh_expand::CULLED);
+            let packed = self.s.m.select(c, culled, invalid, x);
+            let prev = self.corner_prim_cur.expect("corner prim");
+            let updated = match guard {
+                Some(g) => self.s.m.select(c, g, packed, prev),
+                None => packed,
+            };
+            self.corner_prim_cur = Some(updated);
+            return Ok(());
+        }
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -13084,15 +13589,28 @@ impl<'a> Lower<'a> {
                 }
                 Term::CondBr(cond, t, f)
             }
-            LaneExit::End => {
-                if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
-                    // A lane leaving without its final export was killed.
-                    let t = self.s.m.bool(true);
-                    self.s
-                        .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+            LaneExit::End => match self.corner {
+                Some(CornerPass::Prim { mid_block, .. }) => {
+                    let val = self.corner_prim_cur.expect("corner prim");
+                    self.corner_mid_in.push((val, self.cur));
+                    Term::Br(mid_block)
                 }
-                Term::Ret
-            }
+                Some(CornerPass::Vert { degenerate, .. }) => {
+                    let written = self.corner_pos_cur.expect("corner pos");
+                    let ret = self.s.m.new_block();
+                    self.s.m.terminate(ret, Term::Ret);
+                    Term::CondBr(written, ret, degenerate)
+                }
+                None => {
+                    if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
+                        // A lane leaving without its final export was killed.
+                        let t = self.s.m.bool(true);
+                        self.s
+                            .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                    }
+                    Term::Ret
+                }
+            },
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
         let _ = Exit::End;
@@ -13152,13 +13670,26 @@ impl<'a> Lower<'a> {
         if let Some(a) = self.abort {
             return a;
         }
-        let a = self.s.m.new_block();
-        if self.s.pixel {
-            let t = self.s.m.bool(true);
-            self.s
-                .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
-        }
-        self.s.m.terminate(a, Term::Ret);
+        let a = match self.corner {
+            Some(CornerPass::Prim { mid_block, .. }) => {
+                let a = self.s.m.new_block();
+                let culled = self.s.m.i32(super::mesh_expand::CULLED);
+                self.corner_mid_in.push((culled, a));
+                self.s.m.terminate(a, Term::Br(mid_block));
+                a
+            }
+            Some(CornerPass::Vert { degenerate, .. }) => degenerate,
+            None => {
+                let a = self.s.m.new_block();
+                if self.s.pixel {
+                    let t = self.s.m.bool(true);
+                    self.s
+                        .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                }
+                self.s.m.terminate(a, Term::Ret);
+                a
+            }
+        };
         self.abort = Some(a);
         a
     }

@@ -4039,6 +4039,44 @@ impl State {
             }
             return;
         }
+        if p.mesh_corner_vertices > 0 {
+            self.flush_mesh_batch(list);
+            let groups = x.min(65_535);
+            if x > 65_535 {
+                once!(x, "a corner mesh dispatch of more groups than the host takes: cut");
+            }
+            let ran = mesh_test() != 1
+                && mesh_kept(self.pipeline)
+                && self.prepare_for(list, false, true);
+            if ran {
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| self.op_text(format!("mesh-corner {groups}"), false));
+                #[cfg(feature = "diagnostics")]
+                list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, groups, &self.user);
+                self.mesh_scissor(list, true);
+                let verts = p.mesh_corner_vertices;
+                self.record_draw(list, Some(p), || unsafe {
+                    list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    list.list.DrawInstanced(verts, groups, 0, 0);
+                });
+                if self.topology_set && self.topology != 4 {
+                    self.set_topology(list, self.topology);
+                }
+                self.drew(list, Some(p));
+                self.mesh_scissor(list, false);
+                #[cfg(feature = "diagnostics")]
+                {
+                    static DIRECT: std::sync::Once = std::sync::Once::new();
+                    DIRECT.call_once(|| tracing::info!(groups, pipeline = %p.name, "first corner mesh draw"));
+                }
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                crate::pipeline::note_why("corner direct mesh could not be drawn".to_owned());
+            }
+            return;
+        }
         if !can_native_mesh_dispatch(
             p.mesh_draw.is_some(),
             crate::host::host().is_some_and(|h| h.mesh_shaders()),
@@ -5551,6 +5589,76 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        if kind == MESH && p.mesh_corner_vertices > 0 {
+            self.flush_mesh_batch(list);
+            self.flush_ambient_particles(list);
+            if mesh_test() == 1 || !mesh_kept(self.pipeline) {
+                why("mesh draws are switched off");
+                return false;
+            }
+            if max == 0 {
+                return true;
+            }
+            if max != 1 || count.is_some() || stride != 12 {
+                #[cfg(feature = "diagnostics")]
+                why(&format!("corner mesh record shape: stride {stride}, max {max}, count {}", count.is_some()));
+                return false;
+            }
+            let Some(args) = crate::shadow::find_any(arguments, 12) else {
+                why("corner mesh arguments outside title buffers");
+                return false;
+            };
+            self.window = None;
+            args.refresh(list, arguments, 12);
+            let Some(draw_sig) = host_signature(0, 16) else {
+                why("no corner mesh draw signature");
+                return false;
+            };
+            let Some(vertices) = u16::try_from(p.mesh_corner_vertices).ok().filter(|&n| n > 0) else {
+                why("invalid vertex count for corner mesh");
+                return false;
+            };
+            if batches() == 0 {
+                self.batch = None;
+            }
+            let record = crate::indirect::batch::Record::MeshCorner { vertices };
+            let Some((clamped, at)) = self.batched(list, &args, arguments, record) else {
+                why("corner mesh arguments could not be batched");
+                return false;
+            };
+            if !self.prepare_for(list, false, true) {
+                why("corner mesh bindings refused");
+                return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh-corner indirect at {at:#x}"), false));
+            #[cfg(feature = "diagnostics")]
+            list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+            self.mesh_scissor(list, true);
+            self.record_draw(list, Some(p), || unsafe {
+                list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.list.ExecuteIndirect(
+                    &draw_sig,
+                    1,
+                    &clamped,
+                    at + crate::indirect::batch::MESH_DRAW_OFFSET,
+                    None::<&ID3D12Resource>,
+                    0,
+                );
+            });
+            if self.topology_set && self.topology != 4 {
+                self.set_topology(list, self.topology);
+            }
+            self.drew(list, Some(p));
+            self.mesh_scissor(list, false);
+            #[cfg(feature = "diagnostics")]
+            {
+                static INDIRECT: std::sync::Once = std::sync::Once::new();
+                INDIRECT.call_once(|| tracing::info!(pipeline = %p.name, "first corner indirect mesh draw"));
+            }
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         self.flush_mesh_batch(list);
         if kind != DISPATCH
             || p.stages.first().and_then(|s| s.shader.ambient) != Some(crate::ambient::Role::Particles)
@@ -6811,6 +6919,7 @@ mod tests {
             rects: false,
             triangle_inputs: false,
             mesh_draw: None,
+            mesh_corner_vertices: 0,
             name: String::from("depth-only"),
             state: String::new(),
         };

@@ -20,6 +20,13 @@ pub struct MeshExpansion {
     pub vertices_per_group: u32,
 }
 
+/// Single-pass corner vertex shader lowered directly from a mesh program
+/// (eliminates compute expansion, scratch UAV memory, and UAV->SRV barriers).
+pub struct MeshCorner {
+    pub vertex: HostShader,
+    pub vertices_per_group: u32,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub bytes_per_group: u32,
@@ -179,6 +186,33 @@ fn word(s: &mut Shader, block: usize, loaded: V, index: u32) -> V {
 fn read(s: &mut Shader, block: usize, at: V) -> V {
     let loaded = load(s, block, at, 1);
     word(s, block, loaded, 0)
+}
+
+/// Emits zero-area degenerate vertex outputs (`SV_Position = (0, 0, 0, 1)`,
+/// zero elsewhere) into `block` and marks every output component used.
+pub(super) fn emit_degenerate_outputs(s: &mut Shader, block: usize) {
+    let zero = s.m.i32(0);
+    let one_f = s.m.i32(1f32.to_bits());
+    for id in 0..s.outputs.len() {
+        let e = &mut s.outputs[id];
+        e.usage = (1 << e.cols) - 1;
+        let cols = e.cols;
+        let float = e.comp == 9;
+        let position = e.kind == 3;
+        for col in 0..cols {
+            let val = if position && col == 3 { one_f } else { zero };
+            let (name, val) = if float {
+                (
+                    "storeOutput.f32",
+                    s.m.cast(block, Cast::Bitcast, val, s.t.f32),
+                )
+            } else {
+                ("storeOutput.i32", val)
+            };
+            let args = [s.m.i32(id as u32), zero, s.m.i8(col), val];
+            s.op(block, name, Attr::NoUnwind, s.t.void, 5, &args);
+        }
+    }
 }
 
 /// VertexID selects the corner and InstanceID selects the meshlet. Every

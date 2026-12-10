@@ -252,7 +252,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         for (uint s = 0; s < words; s++) {
             dst_args.Store(job.z + s * 4, record[s]);
         }
-        if (kind == 11) {
+        if (kind == 11 || kind == 13) {
             uint instances = record[0] * record[1] * record[2];
             if (instances != 0) {
                 uint was;
@@ -274,6 +274,7 @@ pub(crate) enum Record {
     Standard(u32),
     MeshPair { vertices: u16, groups: u16 },
     MeshPacked { vertices: u16, group_blocks: u16, wave_reset: bool },
+    MeshCorner { vertices: u16 },
 }
 
 impl From<u32> for Record {
@@ -288,13 +289,14 @@ impl Record {
             Self::Standard(kind) => kind,
             Self::MeshPair { .. } => 11,
             Self::MeshPacked { .. } => 12,
+            Self::MeshCorner { .. } => 13,
         }
     }
 
     fn words(self) -> Option<u32> {
         match self {
             Self::Standard(kind) => words(kind),
-            Self::MeshPair { .. } | Self::MeshPacked { .. } => Some(3),
+            Self::MeshPair { .. } | Self::MeshPacked { .. } | Self::MeshCorner { .. } => Some(3),
         }
     }
 
@@ -303,6 +305,7 @@ impl Record {
             Self::Standard(_) => 0,
             Self::MeshPair { vertices, groups } => u32::from(vertices) | u32::from(groups) << 16,
             Self::MeshPacked { vertices, group_blocks, .. } => u32::from(vertices) | u32::from(group_blocks) << 16,
+            Self::MeshCorner { vertices } => u32::from(vertices),
         }
     }
 }

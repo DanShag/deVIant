@@ -154,6 +154,54 @@ struct Learned {
     compares: Vec<(u8, V, V)>,
 }
 
+/// [`FACTS`] at joins: what [`Module::edge_ruled_out`] reads besides the
+/// facts (adapted from `gamingwithhomie/larp`, GPL-3.0-or-later).
+struct EdgeCtx {
+    /// Per block: the reached blocks that branch to it, once per edge.
+    preds: Vec<Vec<usize>>,
+    /// Per instruction: the reached block it is in.
+    block_of: Vec<Option<usize>>,
+    /// Per block asked about: the blocks a path from it leads to (itself
+    /// only by a loop).
+    reach: std::cell::RefCell<HashMap<usize, Vec<bool>>>,
+}
+
+/// The integer comparison that holds of `(b, a)` exactly when `p` holds of
+/// `(a, b)`; none for a float one.
+fn swapped(p: u8) -> Option<u8> {
+    Some(match p {
+        pred::EQ => pred::EQ,
+        pred::NE => pred::NE,
+        pred::IUGT => pred::IULT,
+        pred::IULT => pred::IUGT,
+        pred::IUGE => pred::IULE,
+        pred::IULE => pred::IUGE,
+        pred::SGT => pred::SLT,
+        pred::SLT => pred::SGT,
+        pred::SGE => pred::SLE,
+        pred::SLE => pred::SGE,
+        _ => return None,
+    })
+}
+
+impl EdgeCtx {
+    fn reaches(&self, m: &Module, from: usize, to: usize) -> bool {
+        let mut cache = self.reach.borrow_mut();
+        let seen = cache.entry(from).or_insert_with(|| {
+            let mut seen = vec![false; m.blocks.len()];
+            let mut stack: Vec<usize> = successors(m.blocks[from].term).to_vec();
+            while let Some(b) = stack.pop() {
+                if !seen[b] {
+                    seen[b] = true;
+                    stack.extend(successors(m.blocks[b].term).iter().copied());
+                }
+            }
+            seen
+        });
+        seen[to]
+    }
+}
+
 fn mask(bits: u32) -> u64 {
     if bits >= 64 { !0 } else { (1 << bits) - 1 }
 }
@@ -392,6 +440,22 @@ impl Module {
                 };
                 self.learn(x, holds != (k != 0), facts, learned, depth - 1);
             }
+            // A select whose one side is the other constant: the condition
+            // picked the side that is not.
+            Op::Select(c, a, b) => {
+                let bit = |v: V| self.int_k(v).filter(|&(bits, _)| bits == 1).map(|(_, k)| k != 0);
+                match (bit(a), bit(b)) {
+                    (_, Some(k)) if k != holds => {
+                        self.learn(c, true, facts, learned, depth - 1);
+                        self.learn(a, holds, facts, learned, depth - 1);
+                    }
+                    (Some(k), _) if k != holds => {
+                        self.learn(c, false, facts, learned, depth - 1);
+                        self.learn(b, holds, facts, learned, depth - 1);
+                    }
+                    _ => {}
+                }
+            }
             // The opposite comparison of the same operands.
             Op::Cmp(p, a, b) => {
                 let key = (opposite(p), a, b);
@@ -402,6 +466,71 @@ impl Module {
             }
             _ => {}
         }
+    }
+
+    /// [`FACTS`]: whether `facts` (what holds in the block being walked)
+    /// rule out that the last entry into block `j` came from block `from`.
+    fn edge_ruled_out(&self, from: usize, j: usize, facts: &Facts, repl: &[Option<V>], ctx: &EdgeCtx) -> bool {
+        let (q, side) = match self.blocks[from].term {
+            Some(Term::CondBr(_, t, f)) if t != f && (t == j || f == j) => (from, t == j),
+            Some(Term::Br(_)) => match ctx.preds[from][..] {
+                [q] => match self.blocks[q].term {
+                    Some(Term::CondBr(_, t, f)) if t != f => (q, t == from),
+                    _ => return false,
+                },
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some(Term::CondBr(c, ..)) = self.blocks[q].term else {
+            return false;
+        };
+        let c = resolve(repl, c);
+        let V::Inst(_) = c else { return false };
+        if ctx.reaches(self, j, q) || !self.settled(c, j, ctx) {
+            return false;
+        }
+        if facts.bits.get(&c) == Some(&!side) {
+            return true;
+        }
+        self.known_compare(c, j, facts, ctx) == Some(!side)
+    }
+
+    /// Whether nothing computes `v` again once block `j` is entered.
+    fn settled(&self, v: V, j: usize, ctx: &EdgeCtx) -> bool {
+        match v {
+            V::Inst(i) => ctx.block_of[i as usize].is_some_and(|d| !ctx.reaches(self, j, d)),
+            _ => true,
+        }
+    }
+
+    /// [`FACTS`] at joins: the outcome the facts give comparison `c`
+    /// through another comparison of the same values, its operands the
+    /// other way round. Every value compared must be settled at `j`.
+    fn known_compare(&self, c: V, j: usize, facts: &Facts, ctx: &EdgeCtx) -> Option<bool> {
+        let V::Inst(ci) = c else { return None };
+        let Op::Cmp(p, a, b) = self.insts[ci as usize].op else {
+            return None;
+        };
+        let p = swapped(p).map(|_| p)?;
+        let norm = |v: V| self.settled(v, j, ctx).then_some(v);
+        let (a, b) = (norm(a)?, norm(b)?);
+        for (&f, &holds) in &facts.bits {
+            let V::Inst(fi) = f else { continue };
+            let Op::Cmp(fp, fa, fb) = self.insts[fi as usize].op else {
+                continue;
+            };
+            let (Some(fa), Some(fb), Some(fs)) = (norm(fa), norm(fb), swapped(fp)) else {
+                continue;
+            };
+            if (fp, fa, fb) == (p, a, b) || (fs, fb, fa) == (p, a, b) {
+                return Some(holds);
+            }
+            if (opposite(fp), fa, fb) == (p, a, b) || (opposite(fs), fb, fa) == (p, a, b) {
+                return Some(!holds);
+            }
+        }
+        None
     }
 
     fn int_bits(&self, ty: Ty) -> Option<u32> {
@@ -855,6 +984,25 @@ impl Module {
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
         let mut facts = Facts::default();
+        let mut joins_at: HashMap<u32, usize> = HashMap::new();
+        let mut edges: HashMap<u32, u64> = HashMap::new();
+        let mut edge_ctx = None;
+        if passes & FACTS != 0 {
+            let mut block_of = vec![None; self.insts.len()];
+            for &b in &tree.order {
+                for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    block_of[i as usize] = Some(b);
+                }
+                for &p in &self.blocks[b].phis {
+                    joins_at.insert(p, b);
+                }
+            }
+            edge_ctx = Some(EdgeCtx {
+                preds: tree.preds.clone(),
+                block_of,
+                reach: Default::default(),
+            });
+        }
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
@@ -933,6 +1081,33 @@ impl Module {
                     changed |= bit != v;
                     bit
                 });
+                if let Some(ctx) = &edge_ctx {
+                    let mut read_joins = Vec::new();
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        if let V::Inst(p) = v
+                            && let Some(&j) = joins_at.get(&p)
+                            && repl[p as usize].is_none()
+                        {
+                            read_joins.push((p, j));
+                        }
+                    });
+                    for (p, j) in read_joins {
+                        let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                            continue;
+                        };
+                        let mut open = 0u64;
+                        if incoming.len() > 64 {
+                            open = !0;
+                        } else {
+                            for (k, &(_, from)) in incoming.iter().enumerate() {
+                                if !self.edge_ruled_out(from, j, &facts, &repl, ctx) {
+                                    open |= 1 << k;
+                                }
+                            }
+                        }
+                        *edges.entry(p).or_insert(0) |= open;
+                    }
+                }
                 if let Op::Cmp(p, x, y) = self.insts[i as usize].op
                     && let Some(&holds) = facts.compares.get(&(p, x, y))
                 {
@@ -988,6 +1163,45 @@ impl Module {
             steps.push(Step::Leave(added, learned));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
+            }
+        }
+        if !edges.is_empty() {
+            // A join read by another join or by a branch keeps every edge.
+            for &b in &tree.order {
+                for &q in &self.blocks[b].phis {
+                    if let Op::Phi(incoming) = &self.insts[q as usize].op {
+                        for &(v, _) in incoming {
+                            if let V::Inst(p) = resolve(&repl, v) {
+                                edges.remove(&p);
+                            }
+                        }
+                    }
+                }
+                if let Some(Term::CondBr(c, ..)) = self.blocks[b].term
+                    && let V::Inst(p) = resolve(&repl, c)
+                {
+                    edges.remove(&p);
+                }
+            }
+            for (p, open) in edges {
+                let ty = self.insts[p as usize].ty;
+                let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                    continue;
+                };
+                let n = incoming.len();
+                if n > 64 || open == 0 || open == mask(n as u32) {
+                    continue;
+                }
+                let undef = self.undef(ty);
+                let Op::Phi(incoming) = &mut self.insts[p as usize].op else {
+                    continue;
+                };
+                for (k, inc) in incoming.iter_mut().enumerate() {
+                    if open >> k & 1 == 0 && inc.0 != undef {
+                        inc.0 = undef;
+                        changed = true;
+                    }
+                }
             }
         }
         if !changed {
@@ -2380,5 +2594,67 @@ mod tests {
                 "FIXED must never merge (slot={slot}, space={space}, class={class})"
             );
         }
+    }
+
+    #[test]
+    fn facts_learn_from_select_and_drop_ruled_out_phi_edges() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let out_ty = m.func_ty(void, vec![i32t, i32t]);
+        let sink = m.function("sink", out_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+
+        let entry = m.new_block();
+        let left = m.new_block();
+        let right = m.new_block();
+        let join = m.new_block();
+        let use_blk = m.new_block();
+        let skip_blk = m.new_block();
+
+        let ext = m.global("flag", i32t, 0);
+        let x = m.load(entry, ext);
+        let four = m.i32(4);
+        let cond = m.cmp(entry, pred::IULT, x, four);
+        m.terminate(entry, Term::CondBr(cond, left, right));
+
+        let lv = m.i32(11);
+        m.terminate(left, Term::Br(join));
+        let twenty_two = m.i32(22);
+        let rv = m.bin(right, Bin::Add, x, twenty_two);
+        m.terminate(right, Term::Br(join));
+
+        let phi = m.phi(join, i32t);
+        m.set_phi(phi, vec![(lv, left), (rv, right)]);
+        // Select whose false side is 0; if sel holds, cond must hold too.
+        let t = m.bool(true);
+        let f = m.bool(false);
+        let sel = m.select(join, cond, t, f);
+        m.terminate(join, Term::CondBr(sel, use_blk, skip_blk));
+
+        let zero = m.i32(0);
+        m.call(use_blk, sink, vec![zero, phi]);
+        m.terminate(use_blk, Term::Ret);
+        m.terminate(skip_blk, Term::Ret);
+
+        m.optimise(FOLD | FACTS | DEAD);
+        let undef = m.undef(i32t);
+        let call_inst = m.blocks[use_blk].body[0];
+        let Op::Call(_, args) = &m.insts[call_inst as usize].op else {
+            panic!("expected call");
+        };
+        let V::Inst(phi_inst) = args[1] else {
+            panic!("expected phi arg");
+        };
+        let Op::Phi(incoming) = &m.insts[phi_inst as usize].op else {
+            panic!("expected phi instruction");
+        };
+        // Because `use_blk` implies `sel == true`, which learns `cond == true`,
+        // `right -> join` is ruled out (`undef`) and `DEAD` drops `right`'s add.
+        assert_eq!(m.int_k(incoming[0].0), Some((32, 11)));
+        assert_eq!(incoming[1], (undef, right));
+        assert!(m.blocks[right].body.is_empty());
     }
 }

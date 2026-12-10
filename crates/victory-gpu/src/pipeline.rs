@@ -73,6 +73,8 @@ pub(crate) struct Shader {
     triangle_pixel: OnceLock<Result<Vec<u8>, String>>,
     #[cfg(windows)]
     expanded_mesh: OnceLock<Result<victory_shader::emit::MeshExpansion, String>>,
+    #[cfg(windows)]
+    corner_mesh: OnceLock<Result<victory_shader::emit::MeshCorner, String>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -132,6 +134,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 triangle_pixel: OnceLock::new(),
                 #[cfg(windows)]
                 expanded_mesh: OnceLock::new(),
+                #[cfg(windows)]
+                corner_mesh: OnceLock::new(),
             })
         })
         .clone()
@@ -164,6 +168,13 @@ impl Shader {
         self.expanded_mesh.get_or_init(|| {
             victory_shader::emit::translate_mesh_expansion(&self.container).map_err(|e| e.to_string())
         }).as_ref().map_err(String::as_str)
+    }
+
+    pub(crate) fn corner_mesh(&self) -> Result<&victory_shader::emit::MeshCorner, &str> {
+        self.corner_mesh
+            .get_or_init(|| crate::shader_cache::corner_mesh(&self.container))
+            .as_ref()
+            .map_err(String::as_str)
     }
 
     /// The translation, made on first use; a shader that does not

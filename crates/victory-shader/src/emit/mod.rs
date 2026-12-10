@@ -121,7 +121,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
-pub use mesh_expand::{MeshExpansion, SLOT_MESH_DATA};
+pub use mesh_expand::{MeshCorner, MeshExpansion, SLOT_MESH_DATA};
 pub use rect::rect_list_gs;
 pub use triangle::{needs_barycentrics, triangle_inputs_gs, with_triangle_inputs};
 pub use shader::{
@@ -435,6 +435,12 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// of vertices with one instance per compute group, both starting at zero.
 pub fn translate_mesh_expansion(container: &[u8]) -> Result<MeshExpansion, ShaderError> {
     with_program(container, emit_mesh_expansion)
+}
+
+/// Translate a mesh program directly into a single-pass corner vertex shader
+/// (`SV_VertexID = prim * 3 + corner`, `SV_InstanceID = meshlet`).
+pub fn translate_mesh_corner(container: &[u8]) -> Result<MeshCorner, ShaderError> {
+    with_program(container, emit_mesh_corner)
 }
 
 fn with_program<T>(container: &[u8], run: impl FnOnce(
@@ -888,6 +894,29 @@ pub fn emit_mesh_expansion(
         compute,
         vertex,
         bytes_per_group: layout.bytes_per_group,
+        vertices_per_group: layout.primitives * 3,
+    })
+}
+
+pub fn emit_mesh_corner(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<MeshCorner, ShaderError> {
+    let parts = emission_parts(c, native, p, st, io, res)?;
+    if !parts.inputs.is_empty() {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "corner mesh with an incompatible input signature",
+        });
+    }
+    let layout = mesh_expand::Layout::new(&native.io, &parts.outputs, &parts.prims)?;
+    let vertex = host_shader(HwStage::Vs, res, lower::corner_mesh(&parts, layout)?);
+    Ok(MeshCorner {
+        vertex,
         vertices_per_group: layout.primitives * 3,
     })
 }
@@ -2222,6 +2251,133 @@ mod tests {
             }
         }
         eprintln!("hardware preserved one and four clip distances through compute, VS and GS");
+    }
+
+    #[test]
+    fn mesh_corner_rejects_lds_using_shader() {
+        triangle_mesh_program(TRIANGLE, 4.0, 0, |c, native, p, st, io, res| {
+            let mut native = native.clone();
+            if let StageIo::Ms(ms) = &mut native.io {
+                ms.lds_bytes = 16;
+            }
+            assert!(matches!(
+                emit_mesh_corner(c, &native, p, st, io, res),
+                Err(ShaderError::Unsupported {
+                    what: "mesh expansion requires triangle output, a position and no LDS or primitive attributes",
+                    ..
+                })
+            ));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn mesh_corner_draws_culls_and_clips_on_hardware() {
+        use super::host::{Draw, Host};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_VERTEX;
+
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no hardware for mesh corner");
+            return;
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ps = constant_color();
+        let mut validator =
+            validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
+        for (indices, lit) in [
+            (TRIANGLE, true),
+            (TRIANGLE | EDGE_FLAGS, true),
+            (TRIANGLE | CULL, false),
+            (TRIANGLE | (1 << 25), false),
+        ] {
+            let m = triangle_mesh_program(indices, 4.0, 0, emit_mesh_corner).unwrap();
+            if let Some(v) = &mut validator {
+                v.validate(&mut m.vertex.dxil.clone()).unwrap();
+            }
+            assert_eq!(m.vertices_per_group, 96);
+            let root = host
+                .root_signature_for(&[(&m.vertex, D3D12_SHADER_VISIBILITY_VERTEX)])
+                .unwrap();
+            let pso = host.pipeline_with(&root, &m.vertex.dxil, &ps).unwrap();
+            let pixels = host
+                .draw_primitives(
+                    &root,
+                    &pso,
+                    &Draw {
+                        roots: Vec::new(),
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &[],
+                        stride: 0,
+                        size: (16, 16),
+                        mesh_groups: 0,
+                    },
+                    (
+                        windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                        m.vertices_per_group,
+                    ),
+                    None,
+                )
+                .unwrap();
+            let wanted = if lit { [1.0, 0.5, 0.25, 1.0] } else { [0.0; 4] };
+            assert!(
+                pixels.iter().all(|&pixel| pixel == wanted),
+                "corner mesh indices {indices:#x}"
+            );
+        }
+        for planes in [1, 4] {
+            let m = triangle_mesh_program(TRIANGLE, 4.0, planes, emit_mesh_corner).unwrap();
+            if let Some(v) = &mut validator {
+                v.validate(&mut m.vertex.dxil.clone()).unwrap();
+            }
+            let root = host
+                .root_signature_for(&[(&m.vertex, D3D12_SHADER_VISIBILITY_VERTEX)])
+                .unwrap();
+            for with_gs in [false, true] {
+                let ps = clip_test_color(with_gs);
+                let gs = super::triangle_inputs_gs(&m.vertex.dxil, &ps).unwrap();
+                assert_eq!(gs.is_some(), with_gs);
+                if let (Some(v), Some(gs)) = (&mut validator, &gs) {
+                    v.validate(&mut gs.clone()).unwrap();
+                }
+                let pso = host
+                    .pipeline_with_gs(&root, &m.vertex.dxil, gs.as_deref(), &ps)
+                    .unwrap();
+                let pixels = host
+                    .draw_primitives(
+                        &root,
+                        &pso,
+                        &Draw {
+                            roots: Vec::new(),
+                            textures: &[],
+                            samplers: &[],
+                            vertices: &[],
+                            stride: 0,
+                            size: (16, 16),
+                            mesh_groups: 0,
+                        },
+                        (
+                            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                            m.vertices_per_group,
+                        ),
+                        None,
+                    )
+                    .unwrap();
+                for (i, pixel) in pixels.into_iter().enumerate() {
+                    let visible = i % 16 >= 8 && (planes == 1 || i / 16 < 8);
+                    assert_eq!(
+                        pixel[0],
+                        f32::from(visible),
+                        "corner {planes} planes, GS {with_gs}, pixel {i}"
+                    );
+                }
+            }
+        }
+        eprintln!("hardware drew, culled, and clipped single-pass corner meshlets");
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above
