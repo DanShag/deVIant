@@ -64,6 +64,13 @@ fn skip_activate_from(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_some_and(|v| v == "0")
 }
 
+fn is_unbuilt_rt_indirect_hash(hash: &str) -> bool {
+    matches!(
+        hash,
+        "f22a76fcb967ee59" | "b58eb3ca6ee46427" | "f607780aa8e502d0"
+    )
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
@@ -77,6 +84,13 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     });
     if skip_rt && named(shaders, b"CS_RaytracingResolve") {
         return Some("shades ray-tracing hits without BVH, left out");
+    }
+    if skip_rt
+        && shaders
+            .iter()
+            .any(|s| s.stage == "compute" && is_unbuilt_rt_indirect_hash(&s.hash))
+    {
+        return Some("reads unbuilt RT structures without BVH, left out");
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate = *SKIP_ACTIVATE_RAYS
@@ -672,5 +686,14 @@ mod tests {
         assert!(!skip_activate_from(None));
         assert!(!skip_activate_from(Some(std::ffi::OsStr::new("1"))));
         assert!(skip_activate_from(Some(std::ffi::OsStr::new("0"))));
+    }
+
+    #[test]
+    fn unbuilt_rt_indirect_hashes_match_only_known_targets() {
+        assert!(is_unbuilt_rt_indirect_hash("f22a76fcb967ee59"));
+        assert!(is_unbuilt_rt_indirect_hash("b58eb3ca6ee46427"));
+        assert!(is_unbuilt_rt_indirect_hash("f607780aa8e502d0"));
+        assert!(!is_unbuilt_rt_indirect_hash("191ecaed66eea3b1"));
+        assert!(!is_unbuilt_rt_indirect_hash(""));
     }
 }

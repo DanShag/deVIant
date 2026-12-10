@@ -6,7 +6,7 @@
 //! - `0` / `off`: disabled; runs the title's original upscaler passes.
 //!
 //! `VICTORY_HOST_UPSCALE_SHARP=<0..1>`: RCAS sharpening strength in Pass 2
-//! (default `0.25`, `0` disables sharpening).
+//! (default `0.12`, `0` disables sharpening).
 
 use std::sync::OnceLock;
 
@@ -86,7 +86,7 @@ fn sharpness() -> f32 {
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 1.0))
-            .unwrap_or(0.25)
+            .unwrap_or(0.12)
     })
 }
 
@@ -133,6 +133,15 @@ float3 ycocg_to_rgb(float3 ycc) {
     float co = ycc.y;
     float cg = ycc.z;
     return float3(y + co - cg, y + cg, y - co - cg);
+}
+
+float3 clip_aabb(float3 aabb_min, float3 aabb_max, float3 center, float3 history) {
+    float3 d = history - center;
+    float3 t_exit = abs(d) > 1e-6
+        ? max((aabb_min - center) / d, (aabb_max - center) / d)
+        : float3(1.0, 1.0, 1.0);
+    float t = min(1.0, min(t_exit.x, min(t_exit.y, t_exit.z)));
+    return center + max(t, 0.0) * d;
 }
 "#;
 
@@ -184,7 +193,7 @@ void taau_resolve(uint3 dtid : SV_DispatchThreadID) {
             int2 tap = clamp(base + int2(dx, dy), int2(0, 0), r_max);
             float3 c = sanitize_rgb(color_tex.Load(int3(tap, 0)).rgb);
             float2 d = float2(tap) - rx_jit;
-            float w = exp(-2.0 * dot(d, d));
+            float w = exp(-2.75 * dot(d, d));
             cur_sum += c * w;
             w_sum += w;
 
@@ -250,15 +259,20 @@ void taau_resolve(uint3 dtid : SV_DispatchThreadID) {
             : prev_history.SampleLevel(lin, sample_pos * inv_disp, 0).rgb;
         h = sanitize_rgb(h);
 
+        float speed = length(mv * disp_f);
+        float gamma = lerp(1.15, 0.75, saturate(speed * 0.25));
         float3 mean = m1 / 9.0;
         float3 stddev = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
-        float3 bmin = max(cmin, mean - 1.25 * stddev);
-        float3 bmax = min(cmax, mean + 1.25 * stddev);
-        float3 hist_ycocg = clamp(rgb_to_ycocg(tonemap(h)), bmin, bmax);
-        float3 hist_tm = max(ycocg_to_rgb(hist_ycocg), 0.0);
+        float3 bmin = max(cmin, mean - gamma * stddev);
+        float3 bmax = min(cmax, mean + gamma * stddev);
+        float3 cur_ycc = rgb_to_ycocg(cur_tm);
+        float3 hist_ycc = rgb_to_ycocg(tonemap(h));
+        float3 center_ycc = clamp(mean, bmin, bmax);
+        float3 clipped_ycc = clip_aabb(bmin, bmax, center_ycc, hist_ycc);
+        float3 hist_tm = max(ycocg_to_rgb(clipped_ycc), 0.0);
 
-        float speed = length(mv * disp_f);
-        float alpha = lerp(0.08, 0.22, saturate(speed * 0.15));
+        float luma_diff = abs(cur_ycc.x - hist_ycc.x) / max(max(cur_ycc.x, hist_ycc.x), 0.05);
+        float alpha = lerp(0.10, 0.42, saturate(max(speed * 0.22, luma_diff * 1.25)));
         out_tm = lerp(hist_tm, cur_tm, alpha);
     }
 
