@@ -21,88 +21,86 @@ DeVIant extends the existing Xbox Series compatibility layer with a portable gra
 | RAM | 32 GB DDR4-3600 |
 | Graphics API | Direct3D 12, hardware rendering (`VICTORY_D3D12_WARP=0` / unset) |
 | Console profile | Xbox Series S (`--console series-s`) |
-| Scene / output | 1280 × 720 scene targets observed; host 2-pass TAAU + RCAS upscale to 1920 × 1080 swap chain |
+| Scene / output | 1280 × 720 scene targets observed; title's native FSR4 NewBE upscaler to 1920 × 1080 swap chain active by default (`VICTORY_HOST_UPSCALE=0` / unset); host 2-pass TAAU + RCAS available opt-in (`VICTORY_HOST_UPSCALE=1`) |
 | Frame generation | None added by DeVIant |
-| FSR 3.1 | Not integrated (host 2-pass TAAU + RCAS chain currently active) |
+| FSR 3.1 | Not yet integrated (title's native FSR4 NewBE active by default; opt-in host 2-pass TAAU + RCAS also present) |
 
 ### GTX 1070 benchmarks
 
-Local development measurements on the system above using `diag` builds (`--profile diag --features diagnostics`, Debug Layer, capture and `VICTORY_GPU_TIMING` disabled), the Series S profile, hardware rendering, and the default graphics path unless noted. These are single-machine engineering measurements rather than minimum performance guarantees.
+Local development measurements on the system above using `diag` builds (`--profile diag --features diagnostics`, Debug Layer, capture and `VICTORY_GPU_TIMING` disabled), the Series S profile, hardware rendering, and the default graphics path unless noted. These are single-machine engineering measurements rather than minimum performance guarantees. Note that the Dec 10 benchmark rows below were recorded while `VICTORY_HOST_UPSCALE=1` was still the default; native FSR4 NewBE (`VICTORY_HOST_UPSCALE=0` / unset) is now default for substantially cleaner motion image quality with comparable median throughput (with slightly heavier tail drops).
 
 | Date / build or run | Scene / configuration | Run duration | Median frame time | FPS equivalent |
 | --- | --- | ---: | ---: | ---: |
+| Dec 10 / `f9fd06e` | Interior (late steady-state, `fr>=2000`) — defaults, warm cache | 245 s | 69.15 ms | 14.46 |
+| Dec 10 / `f9fd06e` | Interior (full steady-state, `fr>=1550`) — defaults, warm cache | 245 s | 72.08 ms | 13.87 |
+| Dec 10 / `f1c6092` | Exterior house / porch — defaults, warm cache (`diag`) | 185 s | 82.35 ms | 12.14 |
+| Dec 10 / `f9fd06e` | Exterior house / porch — defaults, warm cache (`diag` / `release`) | 190 s | 84.27 / 84.8 ms | 11.87 / 11.79 |
+| Dec 10 / `f9fd06e` | Exterior movement + camera turn (`fr 1830–2420`) — defaults | 200 s | 89.81 ms | 11.13 |
+| Dec 10 / `f9fd06e` | Exterior daytime phone open (`fr>=2420`) — defaults | 200 s | 74.84 ms | 13.36 |
 | Dec 7 / `ee980e4` | Interior apartment — defaults, warm cache (desktop capture active) | 225 s | 80.51 ms | 12.42 |
 | Dec 7 / `ee980e4` | Exterior house / porch (`[75–120 s]`) — defaults, warm cache (desktop capture active) | 190 s | 95.58 ms | 10.46 |
 | Dec 7 / `ee980e4` | Exterior deck / movement (`[120–190 s]`) — defaults, warm cache (desktop capture active) | 190 s | 97.77 ms | 10.23 |
 | Dec 6 / `43b7e9c` | Exterior house / porch (`[75–120 s]`) — defaults, clean desktop | 195 s | 88.25–89.19 ms | 11.21–11.33 |
 | Dec 6 / `43b7e9c` | Exterior street view — defaults, prior to 8 GiB VRAM tuning | 195 s | 111.55–113.44 ms | 8.82–8.96 |
 | Dec 2 / `d21a588` | Interior prologue — defaults (s. 190–240: p95 `169.90 ms`, 4 intervals > 200 ms) | 245 s | 119.81 ms | 8.35 |
-| Dec 2 / `d21a588` | Interior prologue — `VICTORY_ASYNC_SUBMIT=1` + `VICTORY_JOIN_PARTS=8` (s. 190–240: p95 `149.88 ms`, 0 > 200 ms) | 245 s | 110.97 ms | 9.01 |
-| Nov 27 / `134300` | Interior prologue — Phase E baseline | Not recorded | 119.05 ms | 8.40 |
 | Nov 27 / `144912` | Interior prologue — eight-source indirect batching | 245 s | 101.70 ms | 9.83 |
-| Nov 27 / `153707` | Interior prologue — Phase F reference | 245 s | 100.30 ms | 9.97 |
-| Nov 27 / `153133` | House / deck / phone | 110 s | 147.05 ms | 6.80 |
-| Nov 27 / `153333` | Free-roam save — earlier run | 205 s | 99.10 ms | 10.09 |
-| Nov 27 / `192854` | Free-roam save — triangle-strip candidate, reached street | 205 s | 145.85 ms | 6.86 |
-| Nov 27 / `194334` | Free-roam save — submission-wait reference | 155 s | 148.55 ms | 6.73 |
-| Nov 28 / `060008` | Free-roam save — mirrored placed fills | 155 s | 120.15 ms | 8.32 |
-| Nov 28 / `062756` | Interior prologue — default-path check | 245 s | 120.05 ms | 8.33 |
+| Nov 27 / `134300` | Interior prologue — Phase E baseline | Not recorded | 119.05 ms | 8.40 |
 
 Measurement notes:
-- **Current stability (`ee980e4`)**: The Dec 7 verification suite ran while desktop capture was active (adding GPU/display overhead compared with the clean-desktop `43b7e9c` porch run). Across 5 consecutive exterior runs plus warm interior verification, runs completed with peak DXGI usage of `5910–6069 MiB`, `0` LUT banding regressions, `0` refused passes and `0` D3D12 or NVIDIA driver errors.
-- **Frame-time breakdown (`43b7e9c`)**: Wall-clock ablation with mesh work disabled (`VICTORY_MESH_TEST=skip`) measured `62.5–68.1 ms` on the porch and `75.9–79.9 ms` on the street versus `111.6–113.4 ms` with full meshes — showing that roughly **68%** of exterior frame time is non-mesh work (CPU recording plus non-mesh compute/copy passes) and roughly **32%** is portable mesh expansion.
+- **Current stability (`f9fd06e` / `f2a6a1c`)**: `VICTORY_D3D12_DEBUG=1` + `VICTORY_NO_WATCHDOG=1` passed through `frame=2186` with `0` D3D12 errors/warnings (`id=538/646/1378=0`), `0` `nvlddmkm` resets, and `0.00` indirect overflow. Peak VRAM on exterior `SARC0000` dropped from `7072 MiB` to `6742 MiB` (`-330 MiB`), and GPU power utilization rose from `~91 W` to `101.2 W` (`--release`) at `99%` GPU busy (`0.0 ms` GPU idle).
+- **GPU frame-time shift (`VICTORY_GPU_TIMING=1900`, `9a19bf9 -> f1c6092`)**: Single-pass corner mesh lowering (`682/683`, `99.85%` coverage) plus Zero-GS hardware-interpolated barycentrics (`0/691` corner GS, `0/461` VS GS) cut timed GPU mesh cost from `140.0 ms` down to `21.6 ms` (`-84.6%`) and total timed GPU command cost from `198.3 ms` to `84.7 ms` (`-57.3%`). Non-mesh compute (`dispatch 30.1 ms` + `indirect 26.4 ms`) and `alias copy` (`2.75 ms`) now dominate the remaining frame time.
 - **Async submission trade-off**: While `VICTORY_ASYNC_SUBMIT=1` improved Dec 2 indoor prologue tail pacing (median draw counts differed: `5,042` vs `4,449`), testing on `43b7e9c` regressed the exterior street scene to `123.10–130.30 ms` with higher wait time and VRAM usage. Async submission therefore remains opt-in (`0` by default).
 
 ### Performance targets
 
-Current warm interior and exterior porch/deck scenes reach **10–12 FPS** on the GTX 1070 with default settings. The active milestones are:
+Current default-quality native `1280 × 720` runs reach **~12 FPS** (`82.35–84.8 ms`) on exterior porch/movement scenes and **~13.9–14.5 FPS** (`69.15–72.08 ms`) indoors on GTX 1070. The active milestones are:
 
-1. **Sustained 10–15 FPS** across exterior movement and street traversal on 8 GiB Pascal without VRAM-pressure spikes.
-2. **15 FPS**, then **20+ FPS** with accurate rendering by cutting the remaining ~68% non-mesh CPU/compute/copy overhead and batching mesh expansion further.
+1. **15+ FPS (`<= 66.7 ms`)** on native exterior scenes without resolution scaling or quality reductions by optimizing remaining non-mesh compute passes (`dispatch`/`indirect` `56.5 ms`), `Wave64` lowering, and `alias copy`.
+2. **20+ FPS** with accurate rendering while validating RDNA 1 and additional GPU families.
 
 ## Hardware compatibility
 
 | GPU family | Status |
 | --- | --- |
-| NVIDIA Pascal (GTX 10 series) | GTX 1070 primary target (10–12 FPS in current interior/porch scenes); GTX 1080 Ti (community report) ~7.8 FPS median in earlier builds with artifacts; other models unverified |
+| NVIDIA Pascal (GTX 10 series) | GTX 1070 primary target (~12 FPS exterior, ~14 FPS interior at native `1280 × 720`); GTX 1080 Ti (earlier community report) unverified on current builds; other models unverified |
 | NVIDIA Maxwell (GTX 900 series) / Turing (GTX 16 series) | Not tested on this fork |
 | AMD RDNA 1 (RX 5000 series) | Compatibility target; not tested |
 | AMD Polaris / Vega | Unverified; hardware and driver limitations may apply |
 | NVIDIA RTX / newer AMD GPUs with mesh shaders | Inherited native rendering path; not validated here |
 | Intel GPUs | Not tested |
 
-Native mesh shader support is **not required for the experimental fallback path**. This does not guarantee that every GPU with Direct3D 12 support can run it. Shader model support, wave operations, resource binding, memory capacity and driver capabilities still matter.
+Native mesh shader support is **not required for the experimental fallback path**. On **Windows 10**, an Agility SDK `D3D12\D3D12Core.dll` beside `victory.exe` is dynamically detected and activated at startup (`D3D12SDKVersion` updated before `d3d12.dll` delay-load). Shader model support, wave operations, resource binding, memory capacity and driver capabilities still matter.
 
 ## Current development progress
 
-- **Portable mesh pipeline**: Portable mesh expansion, indirect rendering and validated triangle-strip barycentric rasterization on hardware without native mesh shaders (`64/64` sampled pixels matched an equivalent triangle list).
-- **Mesh & indirect batching**: Coalesced packed mesh-raster `ExecuteIndirect` runs, unified expanded mesh batches, grouped mesh-expansion dispatches, eight-source indirect argument batching, and mesh-expansion fast-bind deduplication (`VICTORY_MESH_EXPAND_FAST_BIND`).
-- **CPU recording & synchronization fast paths**: Ported CPU command-list recording, `OPT_VIEW_MIRROR`, `FAST_HEAP_TABLES`, and `OPT_RELEASE_HELD` fast paths, reduced `card_steps` planning locks/allocations, and serialized `ID3D12PipelineLibrary1` calls and `ID3D12RootSignature` cache misses (`VICTORY_LIBRARY_LOCK`, `VICTORY_ROOT_SIGNATURE_CACHE`).
-- **8 GiB VRAM residency management**: Tightened critical VRAM eviction thresholds (`91% / < 600 MiB` critical, `500 ms` sweep, `1536 MiB` target-room reserve on `<= 8 GiB` adapters) and gated texture prefetch under memory pressure.
+- **Single-pass corner mesh & Zero-GS barycentrics**: Replaced two-step compute mesh expansion + Geometry Shaders for eligible mesh shaders with single-pass corner `vs_6_6` vertex pulling (`VICTORY_MESH_CORNER`, default on, `VMC1` disk cache, `682/683` / `99.85%` coverage) plus hardware-interpolated Zero-GS `Mode::NoGs` barycentric lowering (`VICTORY_BARYCENTRICS_NO_GS`, default on; `0` Geometry Shaders used across tested scenes, with automatic `mesh-expansion` and `triangle_inputs_gs` fallbacks).
+- **Barriers & indirect execution**: Stage-scoped Enhanced Global Barriers via `ID3D12GraphicsCommandList7::Barrier` (`VICTORY_ENHANCED_BARRIERS`, default on when `D3D12_OPTIONS12::EnhancedBarriersSupported`) and direct `ExecuteIndirect` for verified bounded compute shaders (`VICTORY_INDIRECT_DIRECT_BOUNDED`, default on), alongside eight-source indirect argument batching and `MESH_EXPAND_FAST_BIND`.
+- **CPU, streaming & memory**: `TextureQueue::due` anti-starvation (reserving upload slots for unloaded textures), `HostList::used_pipeline` lock bypass when DRED is off, upload buffer pooling (`SPARE_UPLOADS`), non-blocking `DiffersRing` readback, `texback` `RwLock` + buffer pooling, `OPT_VIEW_MIRROR`, `FAST_HEAP_TABLES`, `OPT_RELEASE_HELD`, `FIXED = 256` + `EdgeCtx`/`Op::Select` shader IR folding, and serialized `ID3D12PipelineLibrary1` / `ID3D12RootSignature` misses.
+- **8 GiB VRAM & Windows 10 runtime**: Tightened critical VRAM eviction thresholds (`91% / < 600 MiB`, `1536 MiB` target-room reserve on `<= 8 GiB` cards), dynamic exe-local Agility SDK activation (`.\D3D12\D3D12Core.dll`), explicit adapter-0 enumeration, and opt-in title GPU watchdog disarm (`VICTORY_NO_WATCHDOG=1`).
 - **Image quality & upscaling**:
-  - Replaced the broken FSR4 NewBE chain with a host 2-pass TAAU + RCAS upscale chain (`1280 × 720 -> 1920 × 1080`) and retained `GUARD_BR` shader optimization in the Performance preset.
-  - Eliminated global 3D LUT quantization / JPEG-like sky and wall banding by upgrading point-mip bilinear static samplers (`0x14 -> 0x15`) while preventing deduplication collisions between identical high-LOD (`>= 12.0`) static samplers.
-  - Kept `CS_ScreenProbes_ActivateRays` active without BVH, resolving rainbow bands on blinds, foliage and skin/surface lighting.
-  - Corrected missing water tiles near the player, ambient indoor lighting fallback, unused depth-SRV binding, and close-range hair/beard rendering in tested scenes.
-- **DXIL & diagnostics**: Native high-word integer multiply lowering (`19,024 / 19,125` recorded Wave32 shaders validated), programmatic PIX / GPU capture & `R9G9B9E5` (`DXGI_FORMAT_R32_UINT`) RGB dump decoding, and async Present worker state tracking (eliminating startup D3D12 error `538`).
+  - Fixed CSM cascade `C1`/`C2` shadow blackout by separating comparison static sampler `MaxLOD` in `dedup_static_sampler_max_lod`, eliminating Pascal sampler aliasing.
+  - Fixed invisible/dim daytime in-game phone UI (`909d7b7af414d9e0` luminance curve `max(1/L, L^1.5/512)` — crisp and legible in direct sunlight).
+  - **Upscaling (`VICTORY_HOST_UPSCALE`, default OFF)**: Runs the title's native FSR4 NewBE upscaler by default for clean, accurate motion reconstruction; retains an opt-in (`VICTORY_HOST_UPSCALE=1`) host 2-pass TAAU + RCAS chain (`upscale.rs`) with ray-based YCoCg AABB history clipping, motion-tightened variance box, velocity + luma-disocclusion alpha ramp, and softer RCAS (`0.12`).
+  - Eliminated interior 1-px white fireflies (`Role::Particles` + specular UAV clamping), suppressed indoor sky-cyan reflection blowout, polished 16-px foliage sky-edge ambient silhouettes, fixed global 3D LUT banding (`0x14 -> 0x15`), and skipped 3 unbuilt-RT indirect dispatches when BVH is disabled.
+- **DXIL & diagnostics**: Native high-word integer multiply lowering, programmatic PIX / GPU capture & `R9G9B9E5` / `DXGI_FORMAT_R16_TYPELESS` target decoding, and async Present worker tracking (`0` startup D3D12 error `538`).
 - **Native Launcher (`deVIant Launcher`)**: Early-build Rust/egui launcher (UI and features not final) with runtime selection, Xbox Series S/X & named profiles, Shader Center precompilation/warming, save backups and diagnostics.
 
 Selected runs report zero `nvlddmkm` and zero D3D12 errors, though this is not yet a guarantee of crash-free end-to-end gameplay or complete rendering fidelity.
 
 ## Known issues
 
-- **Non-mesh frame-time dominance**: Roughly 68% of exterior frame time remains outside mesh expansion (CPU recording + non-mesh compute/copy passes), and roughly 32% is mesh expansion.
-- **Exterior movement spikes**: Free-roam street transitions can still push 8 GiB VRAM usage high enough to cause periodic frame-time spikes and streaming delays.
-- **Interior 1-px fireflies**: Isolated single-pixel bright spikes remain on some dark indoor surfaces (localized to pre-tonemap GI/probe compute targets).
-- **Incomplete shader & RT coverage**: Certain mesh-pixel signatures, wave64 compute shaders and BVH/ray-tracing passes remain unsupported or skipped on GTX 1070.
-- **Remaining visual artifacts**: Rectangular patches on distant water, intermittent close-range hair/reflection/skin edge cases, occasional indoor lighting smears, brief window-frame geometry dropouts and first-open blank screen on the in-game phone (often recovers on reopen).
-- **Stability & replay fidelity**: Occasional title access violations or D3D12 device/command-list failures; local frame capture/replay may omit GPU addresses, descriptors or barriers.
+- **Non-mesh compute dominance**: With timed GPU mesh cost reduced to `21.6 ms`, non-mesh compute (`dispatch 30.1 ms` + `indirect 26.4 ms`) and `alias copy` (`2.75 ms`) dominate the remaining `~15–18 ms` gap to 15 FPS on native `1280 × 720` exterior scenes.
+- **Host TAAU motion artifacts (`VICTORY_HOST_UPSCALE=1`, now opt-in)**: Even after AABB/disocclusion refinements, the experimental host TAAU + RCAS chain produces heavy speckling/shimmering in motion compared to native FSR4 NewBE (`VICTORY_HOST_UPSCALE=0` / unset), so native FSR4 NewBE is now default (requiring `1920 × 1080` swap-chain output; `1280 × 720` triggers a division-by-zero in the title's FSR4 path).
+- **First-visit shader compile stutters**: Turning into unseen views or opening the phone for the first time on a fresh cache can still trigger brief ~2 s pipeline-compile spikes until cached.
+- **Non-RT interior floor reflection sheen**: On sunlit indoor wood floors facing windows, missed non-RT sky reflection rays can leave a light glossy haze (preserving clean water reflections).
+- **Incomplete shader & RT coverage**: Certain `wave64` compute shaders, remaining `mesh-expansion` fallbacks (`0bd4d80ad23b106b`), and BVH/ray-tracing passes remain unsupported or disabled without `VICTORY_BVH_BUILDER=1`.
+- **Other hardware & stability**: Lower-VRAM Pascal/AMD configurations (e.g. GTX 1060 6 GB, Vega 7) and non-Pascal architectures remain unverified by maintainers; occasional title access violations or third-party driver crashes may still occur.
 
 ## Build and run
 
 ### Requirements
 
-- Windows x64 (Windows 10/11) with a Direct3D 12-compatible driver.
+- Windows x64 (Windows 10/11) with a Direct3D 12-compatible driver. On Windows 10, place a D3D12 Agility SDK `D3D12\D3D12Core.dll` next to `victory.exe` (dynamically detected and activated at startup).
 - x86-64 CPU with AVX2, as required by the inherited runtime.
 - Rust with Cargo and the MSVC toolchain (minimum Rust 1.88; prefer the repository's pinned toolchain).
 - Visual Studio C++ Build Tools and a Windows SDK.
@@ -222,6 +220,14 @@ Start with defaults (`0` overrides) and toggle one variable at a time when bisec
 | `VICTORY_OPT_VIEW_MIRROR=0` | Disable placed/view mirror CPU fast path for A/B testing |
 | `VICTORY_FAST_HEAP_TABLES=0` | Disable fast heap-table descriptor path for A/B testing |
 | `VICTORY_OPT_RELEASE_HELD=0` | Disable fast release-held optimization for A/B testing |
+| `VICTORY_MESH_CORNER=0` | Disable single-pass corner `vs_6_6` mesh lowering and fall back to compute mesh expansion (default enabled) |
+| `VICTORY_BARYCENTRICS_NO_GS=0` | Disable hardware-interpolated Zero-GS barycentrics and fall back to Geometry Shader emulation (default enabled) |
+| `VICTORY_ENHANCED_BARRIERS=0` | Disable stage-scoped Enhanced Global Barriers (`ID3D12GraphicsCommandList7::Barrier`) (default enabled when supported) |
+| `VICTORY_INDIRECT_DIRECT_BOUNDED=0` | Disable direct `ExecuteIndirect` fast path for verified bounded compute dispatches (default enabled) |
+| `VICTORY_RT_RESOLVE=1` | Re-enable skipped unbuilt-RT resolve/indirect compute shaders when BVH is disabled (default skipped) |
+| `VICTORY_NO_WATCHDOG=1` | Opt-in disarm of title GPU watchdog sites (useful under `VICTORY_D3D12_DEBUG=1` slowdowns; default off) |
+| `VICTORY_HOST_UPSCALE=1` | Enable experimental host 2-pass TAAU + RCAS upscaler instead of title's native FSR4 NewBE (default disabled for cleaner motion image quality) |
+| `VICTORY_HOST_UPSCALE_SHARP` | RCAS sharpening strength (`0..1`, default `0.12`) when `VICTORY_HOST_UPSCALE=1` |
 | `VICTORY_MESH_EXPAND_FAST_BIND=0` | Disable mesh-expansion fast-bind deduplication for A/B testing |
 | `VICTORY_MESH_EXPANSION=0` | Disable portable mesh expansion (diagnostic only) |
 | `VICTORY_MESH_BATCH=0` | Disable mesh batching for A/B testing |
@@ -244,13 +250,13 @@ Do not enable Debug Layer, captures or `VICTORY_GPU_TIMING=1` for FPS benchmarks
 - [x] Add portable triangle-strip handling and validate it on Pascal.
 - [x] Improve indirect batching, mesh-expansion batching and resource synchronization.
 - [x] Rework `deVIant Launcher` with profile, shader warming and save-backup workflows.
-- [x] Replace FSR4 NewBE chain with host 2-pass TAAU + RCAS upscaling and resolve global 3D LUT banding and screen-probe rainbow artifacts.
-- [x] Port CPU command-recording fast paths and add root-signature/pipeline-library thread safety plus 8 GiB VRAM pressure controls.
-- [ ] Cut remaining ~68% non-mesh CPU/compute/copy overhead (`OPT_LIST_REUSE`, `OPT_COPY_BATCH`, `bitcode` optimizations and heavy compute profiling).
-- [ ] Stabilize VRAM and frame pacing during exterior street/movement traversal toward sustained **10–15 FPS** on 8 GiB Pascal.
-- [ ] Batch remaining `MeshExpand` dispatches via `ExecuteIndirect` (`cb0` + root-view coalescing).
-- [ ] Bisect and eliminate pre-tonemap 1-px interior fireflies, complete missing wave64/mesh-pixel/RT shader paths and evaluate official AMD FSR 3.1 Super Resolution.
-- [ ] Reach **15–20+ FPS** in real gameplay on GTX 1070 and validate RDNA 1 and additional GPU families.
+- [x] Add opt-in host 2-pass TAAU + RCAS upscaling (`VICTORY_HOST_UPSCALE=1`), keep native FSR4 NewBE as default, and resolve global 3D LUT banding and screen-probe rainbow artifacts.
+- [x] Port CPU command-recording fast paths, add root-signature/pipeline-library thread safety, 8 GiB VRAM pressure controls, Windows 10 Agility SDK activation, and texture-queue anti-starvation.
+- [x] Land single-pass corner `vs_6_6` mesh lowering, Zero-GS hardware-interpolated barycentrics, stage-scoped Enhanced Barriers, and bounded compute `ExecuteIndirect`.
+- [x] Fix CSM `C1`/`C2` shadow blackout, interior 1-px fireflies, indoor sky-cyan blowout, daytime phone UI legibility, and restore native FSR4 NewBE as default upscaler for clean motion image quality.
+- [ ] Cut remaining non-mesh compute/copy overhead (`dispatch`/`indirect` `56.5 ms`, `Wave64` lowering, `alias copy` `2.75 ms`, and opt-in `VICTORY_SKIP_SHADOW_MESH=far`) toward **15+ FPS** on native exterior scenes.
+- [ ] Address remaining sunlit indoor non-RT wood-floor reflection sheen, first-visit compile hitches, and complete missing `wave64` / RT shader paths.
+- [ ] Reach **15–20+ FPS** in real gameplay on GTX 1070, evaluate official AMD FSR 3.1 Super Resolution (as an alternative to heavy FSR4 NewBE / unstable host TAAU), and validate RDNA 1 / lower-VRAM GPUs.
 
 ## Contributing and reporting results
 
@@ -295,7 +301,9 @@ DeVIant builds on the work of the VIctory community. Upstream attributions are p
 - [codec-d / cool_fox](https://github.com/codec-d/cool_fox) — inherited development tree; repository availability may vary.
 - [DexNom / VIctory](https://github.com/DexNom/VIctory) — ray-tracing fixes, cube gradients and sparse textures.
 - [Belobug / VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) — ambient lighting and pipeline work, including contributions by romainhedouin.
-- CNF Larp (GPL-3.0-or-later) — CPU command-recording, view-mirror and descriptor fast-path patterns adapted for DeVIant.
+- CNF Larp (`gamingwithhomie/larp`, GPL-3.0-or-later) — CPU command-recording, view-mirror, descriptor, `EdgeCtx`/`Op::Select` shader IR, and `BOUNDED_COMPUTE` indirect patterns adapted for DeVIant.
+- `cicicitroen/pascal-gtx10` (GPL-3.0-or-later) — daytime phone luminance curve (`909d7b7af414d9e0`), Zero-GS hardware-interpolated barycentrics approach, and unbuilt-RT indirect skip observations.
+- `trustno1-coder/VIctory-NVIDIA` (GPL-3.0-or-later) — opt-in title GPU watchdog disarm patterns.
 - [FQY55kai / ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY), [myokex / victory-amd](https://github.com/myokex/victory-amd), Geckomacabre, cxy0072019-sketch, Spexivus, joroyt, tightfall, Joshua Odom, and other upstream contributors.
 - [XCL](https://github.com/ivall/xcl) — referenced by upstream for comparative research; the inherited README states no XCL code was incorporated.
 

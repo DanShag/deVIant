@@ -1,9 +1,9 @@
-//! Host 2-pass TAAU + RCAS upscaler replacing the title's 19-dispatch
-//! software FSR4 NewBE fallback.
+//! Host 2-pass TAAU + RCAS upscaler (opt-in alternative to the title's
+//! 19-dispatch software FSR4 NewBE fallback).
 //!
 //! `VICTORY_HOST_UPSCALE`:
-//! - unset / `1` / `on` / `taau`: enabled (default).
-//! - `0` / `off`: disabled; runs the title's original upscaler passes.
+//! - unset / `0` / `off` / `false` / `no`: disabled (default); runs the title's original upscaler passes.
+//! - `1` / `on` / `true` / `yes` / `taau`: enabled; runs the host 2-pass TAAU + RCAS upscaler.
 //!
 //! `VICTORY_HOST_UPSCALE_SHARP=<0..1>`: RCAS sharpening strength in Pass 2
 //! (default `0.12`, `0` disables sharpening).
@@ -64,18 +64,20 @@ pub(crate) fn role(hash: &str) -> Option<Role> {
     }
 }
 
-fn parse_on(value: &str) -> bool {
-    let v = value.trim().to_ascii_lowercase();
-    !matches!(v.as_str(), "0" | "off" | "false" | "no")
+fn on_from(value: Option<&str>) -> bool {
+    match value {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes" | "taau"
+        ),
+        None => false,
+    }
 }
 
-/// Whether the host upscaler is enabled (`VICTORY_HOST_UPSCALE`, default ON).
+/// Whether the host upscaler is enabled (`VICTORY_HOST_UPSCALE`, default OFF).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_HOST_UPSCALE") {
-        Ok(v) => parse_on(&v),
-        Err(_) => true,
-    })
+    *ON.get_or_init(|| on_from(std::env::var("VICTORY_HOST_UPSCALE").ok().as_deref()))
 }
 
 fn sharpness() -> f32 {
@@ -489,11 +491,15 @@ mod tests {
 
     #[test]
     fn parse_switch_values() {
-        assert!(parse_on("1"));
-        assert!(parse_on("on"));
-        assert!(parse_on("taau"));
-        assert!(!parse_on("0"));
-        assert!(!parse_on("OFF"));
+        assert!(!on_from(None));
+        assert!(on_from(Some("1")));
+        assert!(on_from(Some("on")));
+        assert!(on_from(Some("true")));
+        assert!(on_from(Some("yes")));
+        assert!(on_from(Some("taau")));
+        assert!(!on_from(Some("0")));
+        assert!(!on_from(Some("OFF")));
+        assert!(!on_from(Some("")));
     }
 
     #[test]
