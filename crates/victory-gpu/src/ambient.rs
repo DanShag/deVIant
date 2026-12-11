@@ -62,6 +62,9 @@ pub(crate) enum Role {
     /// Bounds the particle light atlas (`ptfx_CS_lightAtlas*`) by the room's
     /// slow average light so indoor dust motes do not receive un-occluded sky.
     Particles,
+    /// Reflections' ray-miss sky lookup (`CS_RayMiss_<8hex>_`), ported from
+    /// CNF Larp / VIctory-Hydra (GPL-3.0-or-later).
+    Miss,
 }
 
 /// The program's part in this, by its name in the container.
@@ -77,9 +80,24 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Reflection)
     } else if has(b"ptfx_CS_lightAtlas") {
         Some(Role::Particles)
+    } else if is_miss(container) {
+        Some(Role::Miss)
     } else {
         None
     }
+}
+
+/// `CS_RayMiss_` and the eight hex digits of a variant's hash (`CS_RayMiss_Volumetrics`
+/// and screen-probe miss shaders do not match).
+fn is_miss(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RayMiss_";
+    container.windows(NAME.len() + 9).any(|w| {
+        w.starts_with(NAME)
+            && w[NAME.len()..NAME.len() + 8]
+                .iter()
+                .all(u8::is_ascii_hexdigit)
+            && w[NAME.len() + 8] == b'_'
+    })
 }
 
 /// Where the resolve writes the diffuse light (R9G9B9E5 as 32-bit integers)
@@ -96,6 +114,9 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 pub(crate) const REFLECTION: (u8, u32) = (1, 128);
 /// Where the particle light atlas is written (`ptfx_CS_lightAtlas*`, R9G9B9E5 as uint).
 pub(crate) const PARTICLE_LIGHT: (u8, u32) = (1, 104);
+/// The reflections' miss program's first root constant: which surfaces its rays are of.
+pub(crate) const MISS_OPAQUE: u32 = 0;
+pub(crate) const MISS_ALPHA: u32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -160,6 +181,49 @@ pub(crate) fn particles_on() -> bool {
     particles() > 0.0
 }
 
+/// Whether opaque and alpha surfaces' sky-miss pass (`CS_RayMiss`) is left out
+/// without BVH so interiors keep screen-space reflections without sky glare
+/// (`VICTORY_RAYMISS_KEEP=1` runs it). Ported from CNF Larp / VIctory-Hydra (GPL-3.0-or-later).
+pub(crate) fn skip_sky_miss() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    let keep = *KEEP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP").is_some_and(|v| v == "1"));
+    !keep && !crate::pipeline::builder_runs()
+}
+
+fn parse_factor(var: &str, default: f32, max: f32) -> f32 {
+    std::env::var(var)
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map_or(default, |v| v.min(max))
+}
+
+/// Upper bound multiple on resolved indirect light relative to the local estimate
+/// (`VICTORY_AMBIENT_MOST`, default 12.0).
+fn most_factor() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_factor("VICTORY_AMBIENT_MOST", 12.0, 1.0e3))
+}
+
+/// Per-channel hue cap relative to luma on the indirect estimate
+/// (`VICTORY_AMBIENT_HUE`, default 1.6; 0 disables).
+fn hue_factor() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_factor("VICTORY_AMBIENT_HUE", 1.6, 100.0))
+}
+
+/// Cool moonlight floor in dark outdoor scenes (`VICTORY_AMBIENT_NIGHT`, default 0.05; 0 disables).
+fn night_factor() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_factor("VICTORY_AMBIENT_NIGHT", 0.05, 1.0e3))
+}
+
+/// Chromatic probe-garbage scrub (`VICTORY_AMBIENT_CHROMA_SCRUB=0` disables, default on).
+fn chroma_scrub() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_CHROMA_SCRUB").is_none_or(|v| v != "0"))
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -176,7 +240,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 32
 #define CY 18
 #define CELLS (CX * CY)
@@ -186,7 +250,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float refl;
-    float particles;
+    float particles; float hue; float night; uint chroma_scrub;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean; at
@@ -436,7 +500,17 @@ void raise(uint3 at : SV_DispatchThreadID) {
         found = cells[CELLS].rgb;
     }
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = (any(isnan(found)) || any(isinf(found))) ? 0.0 : max(found, 0.0);
+    if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
     float3 was = unpack(light[p]);
+    was = (any(isnan(was)) || any(isinf(was))) ? 0.0 : max(was, 0.0);
+    // Magenta/violet/blue garbage left in unbuilt screen-probe history.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (chroma_scrub != 0) {
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+    }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory. Tighten the ceiling near
     // foreground/sky depth discontinuities to suppress 16px probe tile blocks.
@@ -446,7 +520,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * eff_most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    light[p] = pack(max(was, found));
+    float3 now = max(was, found);
+    if (night > 0.0) now = max(now, float3(0.937, 1.012, 1.065) * night * open);
+    light[p] = pack(now);
 }
 #endif
 
@@ -693,6 +769,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Particles && particles() == 0.0 {
         return false;
     }
+    if role == Role::Miss {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -705,17 +784,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 13];
+    let mut words = [0u32; 16];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
     words[6] = views.size[0];
     words[7] = views.size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = most_factor().to_bits();
     words[10] = air().to_bits();
     words[11] = reflection().to_bits();
     words[12] = particles().to_bits();
+    words[13] = hue_factor().to_bits();
+    words[14] = night_factor().to_bits();
+    words[15] = u32::from(chroma_scrub());
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used the views, so their textures are in the states
@@ -723,7 +805,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l, None);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }
@@ -773,6 +855,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
                 list.clear_gpu_dirty();
             }
+            Role::Miss => unreachable!(),
         }
     }
     true
@@ -800,7 +883,19 @@ mod tests {
         assert_eq!(role(b"sr_tracing:CS_ResolveScreenSpace_130d3d04"), Some(Role::Reflection));
         assert_eq!(role(b"..ptfx_CS_lightAtlas_NonLocalLights_Sprite_7939318e_Wrapped.."), Some(Role::Particles));
         assert_eq!(role(b"..ptfx_CS_lightAtlas_Sprite_7939318e_Wrapped.."), Some(Role::Particles));
+        assert_eq!(role(b"..CS_RayMiss_1234abcd_Wrapped.."), Some(Role::Miss));
+        assert_eq!(role(b"..CS_RayMiss_Volumetrics_1234abcd.."), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
+    }
+
+    #[test]
+    fn ambient_defaults_and_shader_constants_match_stage4_tuning() {
+        assert_eq!(most_factor(), 12.0);
+        assert_eq!(hue_factor(), 1.6);
+        assert_eq!(night_factor(), 0.05);
+        assert!(chroma_scrub());
+        assert!(SOURCE.contains("num32BitConstants=16"));
+        assert!(SOURCE.contains("float hue; float night; uint chroma_scrub;"));
     }
 
     /// The passes compile with the system's compiler and the host takes them.

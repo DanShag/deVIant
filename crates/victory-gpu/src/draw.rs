@@ -3395,6 +3395,9 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            return;
+        }
         self.flush_mesh_batch(list);
         let role = p.stages.first().and_then(|s| s.shader.ambient);
         if role != Some(crate::ambient::Role::Particles) {
@@ -3697,6 +3700,31 @@ impl State {
         )
     }
 
+    /// First root constant of a `CS_RayMiss` dispatch (`MISS_OPAQUE`, `MISS_ALPHA`, or water).
+    /// Ported from CNF Larp / VIctory-Hydra (GPL-3.0-or-later).
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Leaves out `CS_RayMiss` on opaque/alpha surfaces without BVH so interior floors keep
+    /// screen-space reflections without sky glare; water stays untouched.
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        crate::ambient::skip_sky_miss()
+            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && matches!(
+                self.miss_layer(p),
+                crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA
+            )
+    }
+
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
@@ -3716,11 +3744,12 @@ impl State {
             Role::Air => AIR,
             Role::Reflection => REFLECTION,
             Role::Particles => PARTICLE_LIGHT,
+            Role::Miss => return false,
         };
         let image = self.bound_table_entry(t, heap, ResourceType::Uav, at);
         let depth = match role {
             Role::Resolve => self.bound_table_entry(t, heap, ResourceType::Srv, DEPTH),
-            Role::Radiance | Role::Air | Role::Reflection | Role::Particles => None,
+            Role::Radiance | Role::Air | Role::Reflection | Role::Particles | Role::Miss => None,
         };
         let Some((of, image)) = image.filter(|_| role != Role::Resolve || depth.is_some()) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -5481,6 +5510,10 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and alpha surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            return false;
+        }
         if kind == MESH && let Some(mesh) = &p.mesh_draw {
             self.flush_ambient_particles(list);
             if mesh_test() == 1 || !mesh_kept(self.pipeline) {
