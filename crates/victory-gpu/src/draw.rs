@@ -435,6 +435,9 @@ pub(crate) struct State {
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
     host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
+    /// Depth target pixel size `(width, height)` when depth-only is bound
+    /// and `VICTORY_SKIP_SHADOW_MESH` is enabled, or `(0, 0)`.
+    depth_only_size: (u32, u32),
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -559,6 +562,7 @@ impl State {
         self.color_views.clear();
         self.depth_view = None;
         self.host_targets = None;
+        self.depth_only_size = (0, 0);
         self.viewports.clear();
         self.scissors.clear();
         self.blend = None;
@@ -743,6 +747,73 @@ fn mesh_kept(pipeline: usize) -> bool {
 
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// Mesh draws to far shadow cascades left out since the last frame line
+/// ([`State::far_shadow_mesh`]).
+static SHADOW_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+fn parse_far_shadow_keep(raw: &str) -> (Option<u32>, bool) {
+    let v = raw.trim().to_ascii_lowercase();
+    let default_off = matches!(v.as_str(), "" | "0" | "off" | "false" | "none");
+    let keep = match v.as_str() {
+        "" | "0" | "off" | "false" | "none" => None,
+        "1" | "on" | "true" | "far" | "near" | "smart" => Some(2),
+        "all" => Some(0),
+        _ => v
+            .strip_prefix("keep=")
+            .or_else(|| v.strip_prefix("near="))
+            .and_then(|n| n.parse().ok()),
+    };
+    (keep, !default_off && keep.is_none())
+}
+
+/// `VICTORY_SKIP_SHADOW_MESH`: the sun's shadow cascades whose mesh draws are
+/// kept (the nearest ones), `None` for all of them (unset, `0`, `off`).
+/// `far` (or `1`, `on`) keeps two, `keep=N` keeps `N`, `all` none. Read once.
+fn far_shadow_keep() -> Option<u32> {
+    static KEEP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let raw = std::env::var("VICTORY_SKIP_SHADOW_MESH").ok()?;
+        let (keep, invalid) = parse_far_shadow_keep(&raw);
+        if let Some(keep) = keep {
+            tracing::info!(
+                keep,
+                "shadows: the sun's far cascades left out for mesh draws (VICTORY_SKIP_SHADOW_MESH)"
+            );
+        } else if invalid {
+            tracing::warn!(
+                value = raw,
+                "VICTORY_SKIP_SHADOW_MESH: not a value (off, far, all, keep=N), ignored"
+            );
+        }
+        keep
+    })
+}
+
+fn is_far_shadow_cascade_cell(depth_only_size: (u32, u32), vp: &D3D12_VIEWPORT, keep: u32) -> bool {
+    let (w, h) = depth_only_size;
+    if w == 0
+        || !(vp.Width >= 1.0 && vp.Width == vp.Height)
+        || ((w as f32) < vp.Width * 1.5 && (h as f32) < vp.Height * 1.5)
+    {
+        return false;
+    }
+    let cols = ((w as f32 / vp.Width).round() as u32).max(1);
+    let cell = ((vp.TopLeftY / vp.Height).round().max(0.0) as u32)
+        .saturating_mul(cols)
+        .saturating_add((vp.TopLeftX / vp.Width).round().max(0.0) as u32);
+    cell >= keep
+}
+
+/// The frame line's part for [`SHADOW_LEFT_OUT`], if any are left out.
+pub(crate) fn shadow_line(frames: f64) {
+    let left_out = SHADOW_LEFT_OUT.swap(0, Ordering::Relaxed);
+    if left_out != 0 && frames > 0.0 {
+        tracing::info!(
+            "shadows: {:.0} mesh draws a frame left out in far cascades",
+            left_out as f64 / frames
+        );
+    }
+}
 #[cfg(feature = "diagnostics")]
 static PACKED_EXPAND_DRAWS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
@@ -1398,6 +1469,15 @@ impl State {
         self.color_views.clear();
         self.color_views.extend(views.into_iter().map(|(texture, desc)| (texture.cloned(), desc)));
         self.depth_view = dsv.map(|(texture, record)| (texture.clone(), record.depth_desc()));
+        self.depth_only_size = if self.targets.is_empty() && far_shadow_keep().is_some() {
+            self.depth_view.as_ref().map_or((0, 0), |(texture, _)| {
+                // SAFETY: a live host texture bound as DSV.
+                let desc = unsafe { texture.GetDesc() };
+                (desc.Width as u32, desc.Height)
+            })
+        } else {
+            (0, 0)
+        };
         self.bind_targets(list, host);
     }
 
@@ -4046,11 +4126,35 @@ impl State {
         }
     }
 
+    /// Whether this mesh draw goes to a far cascade of the sun's shadow
+    /// atlas that `VICTORY_SKIP_SHADOW_MESH` leaves out (counted for the
+    /// frame line). A cascade is a square cell of a depth-only target larger
+    /// than the viewport (e.g. 768x3072: four cells near to far); a depth-only
+    /// target filled by the viewport (a lamp shadow or slice) is always drawn.
+    /// Adapted from CNF Larp / Darner-nomesh-patch (`LARP_SKIP_SHADOW_MESH`,
+    /// GPL-3.0-or-later).
+    fn far_shadow_mesh(&self) -> bool {
+        let Some(keep) = far_shadow_keep() else {
+            return false;
+        };
+        let Some(vp) = self.viewports.first() else {
+            return false;
+        };
+        if !is_far_shadow_cascade_cell(self.depth_only_size, vp, keep) {
+            return false;
+        }
+        SHADOW_LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.flush_ambient_particles(list);
         self.window = None;
+        if self.far_shadow_mesh() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
@@ -5513,6 +5617,9 @@ impl State {
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque and alpha surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
             return false;
+        }
+        if kind == MESH && self.far_shadow_mesh() {
+            return true;
         }
         if kind == MESH && let Some(mesh) = &p.mesh_draw {
             self.flush_ambient_particles(list);
@@ -7435,5 +7542,42 @@ mod record_hash_tests {
         });
         s.recycle_clear();
         assert!(s.pending_particles.is_none());
+    }
+
+    #[test]
+    fn parse_far_shadow_keep_handles_variants() {
+        assert_eq!(super::parse_far_shadow_keep(""), (None, false));
+        assert_eq!(super::parse_far_shadow_keep("off"), (None, false));
+        assert_eq!(super::parse_far_shadow_keep("0"), (None, false));
+        assert_eq!(super::parse_far_shadow_keep("far"), (Some(2), false));
+        assert_eq!(super::parse_far_shadow_keep("1"), (Some(2), false));
+        assert_eq!(super::parse_far_shadow_keep("all"), (Some(0), false));
+        assert_eq!(super::parse_far_shadow_keep("keep=3"), (Some(3), false));
+        assert_eq!(super::parse_far_shadow_keep("near=1"), (Some(1), false));
+        assert_eq!(super::parse_far_shadow_keep("bogus"), (None, true));
+    }
+
+    #[test]
+    fn is_far_shadow_cascade_cell_skips_far_cascades_and_keeps_lamps() {
+        let vp = |x: f32, y: f32, side: f32| super::D3D12_VIEWPORT {
+            TopLeftX: x,
+            TopLeftY: y,
+            Width: side,
+            Height: side,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        // 768x3072 sun cascade atlas: cells 0,1 kept and 2,3 skipped under `keep=2`.
+        assert!(!super::is_far_shadow_cascade_cell((768, 3072), &vp(0.0, 0.0, 768.0), 2));
+        assert!(!super::is_far_shadow_cascade_cell((768, 3072), &vp(0.0, 768.0, 768.0), 2));
+        assert!(super::is_far_shadow_cascade_cell((768, 3072), &vp(0.0, 1536.0, 768.0), 2));
+        assert!(super::is_far_shadow_cascade_cell((768, 3072), &vp(0.0, 2304.0, 768.0), 2));
+        // 2x2 packed cascade atlas: cell index increases row-major.
+        assert!(!super::is_far_shadow_cascade_cell((1536, 1536), &vp(768.0, 0.0, 768.0), 2));
+        assert!(super::is_far_shadow_cascade_cell((1536, 1536), &vp(0.0, 768.0, 768.0), 2));
+        // Single lamp shadow target / array slice filling viewport is always preserved.
+        assert!(!super::is_far_shadow_cascade_cell((512, 512), &vp(0.0, 0.0, 512.0), 0));
+        // Color+depth or unset depth-only size is never treated as shadow cascade.
+        assert!(!super::is_far_shadow_cascade_cell((0, 0), &vp(0.0, 1536.0, 768.0), 0));
     }
 }
