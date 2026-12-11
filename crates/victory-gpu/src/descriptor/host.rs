@@ -4239,7 +4239,12 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+fn fits(
+    texture: &ID3D12Resource,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+    castable_r9g9b9e5: bool,
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -4281,6 +4286,9 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         if let Some(format) = format {
             *format = d.Format;
         }
+        return true;
+    }
+    if !unordered && castable_r9g9b9e5 && view == 67 {
         return true;
     }
     if family(view) != family(own) {
@@ -4432,7 +4440,9 @@ fn make_twinned(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
-            if let Some(copy) = crate::resource::host_copy(resource) {
+            let cast_source = crate::resource::alias_cast_source(resource);
+            let copy_resource = cast_source.unwrap_or(resource);
+            if let Some(copy) = crate::resource::host_copy(copy_resource) {
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
@@ -4459,7 +4469,49 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                if cast_source.is_some() && desc.is_none() {
+                    // SAFETY: a live resource.
+                    let own = unsafe { texture.GetDesc() };
+                    desc = Some(match own.Dimension {
+                        D3D12_RESOURCE_DIMENSION_TEXTURE3D => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+                            Shader4ComponentMapping: 5768,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture3D: D3D12_TEX3D_SRV {
+                                    MipLevels: u32::from(own.MipLevels),
+                                    ..Default::default()
+                                },
+                            },
+                        },
+                        D3D12_RESOURCE_DIMENSION_TEXTURE2D if own.DepthOrArraySize > 1 => {
+                            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                                Shader4ComponentMapping: 5768,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                        MipLevels: u32::from(own.MipLevels),
+                                        ArraySize: u32::from(own.DepthOrArraySize),
+                                        ..Default::default()
+                                    },
+                                },
+                            }
+                        }
+                        _ => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                            Shader4ComponentMapping: 5768,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2D: D3D12_TEX2D_SRV {
+                                    MipLevels: u32::from(own.MipLevels),
+                                    ..Default::default()
+                                },
+                            },
+                        },
+                    });
+                }
+                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.castable_r9g9b9e5) {
                     return None;
                 }
                 // Levels on demand (`crate::tiles`): a texture made level by
@@ -4467,7 +4519,7 @@ fn make_twinned(
                 // and has memory, if the title's view starts before it (a
                 // level without memory reads zeros: a black texture). The
                 // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
+                if let Some(first) = crate::resource::first_shown(copy_resource)
                     && first > 0
                 {
                     // SAFETY: a live resource.
@@ -4551,7 +4603,7 @@ fn make_twinned(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, false) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.

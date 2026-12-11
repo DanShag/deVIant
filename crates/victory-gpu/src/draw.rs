@@ -2472,7 +2472,8 @@ impl State {
                 if sync.is_some() || origin != this_list {
                     let placed = crate::descriptor::host::placed_texture(&view);
                     if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) {
-                        let resource = resource as This;
+                        let resource = crate::resource::alias_cast_source(resource as This)
+                            .unwrap_or(resource as This);
                         let texture = crate::resource::host_resource(resource);
                         let title_fills = texture.is_some_and(crate::texture::title_written);
                         let first = match (&placed, &view) {
@@ -3123,7 +3124,9 @@ impl State {
                 break;
             }
             let resource = match placed.as_ref().or(view.as_ref()) {
-                Some(&View::Shader(resource, _)) => resource as This,
+                Some(&View::Shader(resource, _)) => {
+                    crate::resource::alias_cast_source(resource as This).unwrap_or(resource as This)
+                }
                 _ => {
                     at_once();
                     host.texture_slot_done(index, write, None);
@@ -6511,39 +6514,49 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
-            // A view the title placed, in another format, in the memory of
-            // a texture the host writes: that texture's texels, copied on
-            // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
-            if !aliased
-                && let Some(t) = crate::resource::host_copy(*resource as This)
-                && t.flags() & 0x7 == 0
-            {
-                // (A texture the title writes: no target, depth or unordered
-                // access, `crate::texture::title_written`.)
-                // Of a texture the title placed, the levels the view shows.
-                let first = match (&placed, view) {
-                    (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
-                    _ => 0,
-                };
-                crate::texture::upload_from(list, *resource as This, first);
-            }
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(*resource as This, false, false);
+            // Lifetime & barrier invariant: when `alias_cast_source` finds a
+            // castable `R32_UINT` host UAV texture for a placed `R9G9B9E5` view,
+            // both the descriptor slot (`keep`) and `list.states` (`ensure_state`)
+            // hold `source`'s `HostTexture` through the fence, so UAV writes and
+            // SRV reads synchronize directly on `source` without `texture::alias`.
+            let state_resource = if let Some(source) = crate::resource::alias_cast_source(*resource as This) {
+                source
+            } else {
+                // A view the title placed, in another format, in the memory of
+                // a texture the host writes: that texture's texels, copied on
+                // the host (title memory does not have them).
+                let aliased = crate::resource::alias_of(*resource as This)
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+                if !aliased
+                    && let Some(t) = crate::resource::host_copy(*resource as This)
+                    && t.flags() & 0x7 == 0
+                {
+                    // (A texture the title writes: no target, depth or unordered
+                    // access, `crate::texture::title_written`.)
+                    // Of a texture the title placed, the levels the view shows.
+                    let first = match (&placed, view) {
+                        (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
+                        _ => 0,
+                    };
+                    crate::texture::upload_from(list, *resource as This, first);
+                }
+                // A depth texture shaders also write: what they wrote, first.
+                list.twin_use(*resource as This, false, false);
+                *resource as This
+            };
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
-            let state = if tested != 0 && tested == *resource {
+            let state = if tested != 0 && tested == state_resource as usize {
                 TESTED_DEPTH.set((tested, true));
                 DEPTH_READ | SHADER_RESOURCE
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            crate::list::ensure_state(list, state_resource, state);
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
-                && let Some(t) = crate::resource::host_resource(*resource as This)
+                && let Some(t) = crate::resource::host_resource(state_resource)
             {
                 // SAFETY: a live resource.
                 let d = unsafe { t.GetDesc() };
