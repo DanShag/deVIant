@@ -9,6 +9,9 @@ use std::collections::HashMap;
 
 pub mod census;
 pub mod opt;
+pub(super) mod pairs;
+
+use opt::map_operands;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

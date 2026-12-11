@@ -846,3 +846,107 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
         }
     }
 }
+
+#[test]
+fn lane_pairs_matches_console_wave64_semantics_and_validates_dxil() {
+    let native = program(0xBF88_0000); // s_cbranch_execz
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let per_lane = structure::structure(&p).expect("structure");
+    let wide: HashSet<usize> = (0..p.blocks.len())
+        .filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some())
+        .collect();
+    let st = structure::structure_wide(&p, &wide).expect("structure_wide");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let lowered = lower::with_lane_pairs(|| {
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    });
+    lower::TEST_HOST_WAVE.set(was);
+    let lowered = lowered.expect("lane_pairs lower");
+    assert_eq!(lowered.wave_size, Some(32));
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("paired DXIL validation failed");
+    }
+    let ref64 = on_64_lanes(&native, &p);
+    for cutoff in [0u32, 1, 7, 31, 32, 33, 47, 64] {
+        let expected = (0..cutoff).fold(0u32, |m, t| m | (1u32 << (t >> 1)));
+        if let Some(got) = dispatched(&shader, &[cutoff]) {
+            assert_eq!(got, expected, "paired cutoff {cutoff}");
+        }
+        if let Some(got64) = dispatched(&ref64, &[cutoff]) {
+            assert_eq!(got64, expected, "ref64 cutoff {cutoff}");
+        }
+    }
+}
+
+#[test]
+fn lane_pairs_declines_programs_with_group_memory() {
+    let mut native = program(0xBF88_0000);
+    // `rsrc2` bits 15..23 encode LDS size in 128-dword (512-byte) blocks: 1 block = 512 bytes.
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: (5 << 1) | (1 << 15),
+        threads: [64, 1, 1],
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let res = lower::with_lane_pairs(|| {
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    });
+    lower::TEST_HOST_WAVE.set(was);
+    let Err(err) = res else {
+        panic!("expected Unsupported when LDS is present");
+    };
+    assert!(
+        matches!(err, ShaderError::Unsupported { .. }),
+        "expected Unsupported when LDS is present, got {err:?}"
+    );
+}
+
+#[test]
+fn wave64_pairs_mode_parses_default_eager_and_off() {
+    use super::{Wave64PairsMode, parse_wave64_pairs};
+    use std::ffi::OsStr;
+
+    assert_eq!(parse_wave64_pairs(None), Wave64PairsMode::Fallback);
+    assert_eq!(parse_wave64_pairs(Some(OsStr::new(""))), Wave64PairsMode::Fallback);
+    assert_eq!(parse_wave64_pairs(Some(OsStr::new("1"))), Wave64PairsMode::Eager);
+    assert_eq!(parse_wave64_pairs(Some(OsStr::new("all"))), Wave64PairsMode::Eager);
+    assert_eq!(parse_wave64_pairs(Some(OsStr::new("0"))), Wave64PairsMode::Off);
+    assert_eq!(parse_wave64_pairs(Some(OsStr::new("off"))), Wave64PairsMode::Off);
+}

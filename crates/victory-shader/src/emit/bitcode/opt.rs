@@ -227,7 +227,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -330,7 +330,8 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    /// Reverse postorder, predecessor lists, and immediate dominators.
+    pub(super) fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -398,6 +399,12 @@ impl Module {
                 }
             }
         }
+        (order, preds, idom)
+    }
+
+    fn dominator_tree(&self) -> Tree {
+        let n = self.blocks.len();
+        let (order, preds, idom) = self.analyze();
         let mut children = vec![Vec::new(); n];
         for &b in &order[1..] {
             children[idom[b]].push(b);

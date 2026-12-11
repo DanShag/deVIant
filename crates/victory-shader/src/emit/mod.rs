@@ -478,6 +478,31 @@ const WATER_TILE_LIST: [u8; 16] = [
     0xf5, 0xd1, 0x0c, 0xde, 0x74, 0x33, 0x37, 0x82, 0xf3, 0x0f, 0x9b, 0xb5, 0x56, 0xc0, 0x73, 0xd4,
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wave64PairsMode {
+    Fallback,
+    Eager,
+    Off,
+}
+
+fn parse_wave64_pairs(val: Option<&std::ffi::OsStr>) -> Wave64PairsMode {
+    match val.and_then(|v| v.to_str()).map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("1") || s.eq_ignore_ascii_case("all") => {
+            Wave64PairsMode::Eager
+        }
+        Some(s) if s == "0" || s.eq_ignore_ascii_case("off") => Wave64PairsMode::Off,
+        _ => Wave64PairsMode::Fallback,
+    }
+}
+
+/// `VICTORY_WAVE64_PAIRS`: unset (default) uses 2-lane-per-thread pairing only as an
+/// automatic fallback for stuck wave64 compute shaders; `1`/`all` tries it eagerly ahead
+/// of 2-wave LDS; `0`/`off` disables it.
+fn wave64_pairs_mode() -> Wave64PairsMode {
+    static MODE: std::sync::OnceLock<Wave64PairsMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_wave64_pairs(std::env::var_os("VICTORY_WAVE64_PAIRS").as_deref()))
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -487,6 +512,25 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let pairs_mode = wave64_pairs_mode();
+    let pairs_eligible = native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && matches!(&native.io, crate::native::StageIo::Cs(cs) if cs.lds_bytes() == 0);
+    if pairs_mode == Wave64PairsMode::Eager && pairs_eligible {
+        let r = lane_pairs(c, native, p);
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            match &r {
+                Ok((_, wave)) => eprintln!("WAVE64-PAIRS: wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-PAIRS: declined ({e})"),
+            }
+        }
+        if let Ok((shader, wave)) = r
+            && !(wave == Some(64) && lower::host_max_wave() == 32)
+        {
+            return Ok(shader);
+        }
+    }
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
@@ -622,6 +666,13 @@ pub fn emit(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
+                if pairs_mode == Wave64PairsMode::Fallback && pairs_eligible {
+                    let again = lane_pairs(c, native, p);
+                    report("lane pairs", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
@@ -742,6 +793,24 @@ pub fn emit(
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+}
+
+/// Wave64 compute program lowered for 64-lane waves with lane-mask branches taken wave-wide
+/// (`structure_wide`), then paired so each host thread of 32 carries console lanes `n` and
+/// `n + 32`. Ported from CNF Larp / pascal-gtx10 (GPL-3.0-or-later).
+fn lane_pairs(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let per_lane = structure::structure(p)?;
+    let wide: std::collections::HashSet<usize> = (0..p.blocks.len())
+        .filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some())
+        .collect();
+    let st = structure::structure_wide(p, &wide)?;
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res))
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
