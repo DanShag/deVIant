@@ -7492,6 +7492,17 @@ impl HostList {
                 BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
                 MESH_EXPANSION_NOTES[0].fetch_add(u64::from(words.add(5).read_volatile()), Ordering::Relaxed);
                 MESH_EXPANSION_NOTES[1].fetch_add(u64::from(words.add(6).read_volatile()), Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                {
+                    let exempt = &crate::indirect::EXEMPT_ASKED;
+                    exempt[0].fetch_add(u64::from(words.add(7).read_volatile()), Ordering::Relaxed);
+                    exempt[1].fetch_max(u64::from(words.add(8).read_volatile()), Ordering::Relaxed);
+                    exempt[2].fetch_max(u64::from(words.add(9).read_volatile()), Ordering::Relaxed);
+                    for k in 0..10 {
+                        words.add(k).write_volatile(0);
+                    }
+                }
+                #[cfg(not(feature = "diagnostics"))]
                 for k in 0..7 {
                     words.add(k).write_volatile(0);
                 }
@@ -7527,7 +7538,11 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16, 20, 24].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+        #[cfg(feature = "diagnostics")]
+        let offsets = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36];
+        #[cfg(not(feature = "diagnostics"))]
+        let offsets = [0u64, 4, 8, 12, 16, 20, 24];
+        let zeros = offsets.map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
@@ -7568,7 +7583,11 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 24);
+            #[cfg(feature = "diagnostics")]
+            let note_bytes = 36u64;
+            #[cfg(not(feature = "diagnostics"))]
+            let note_bytes = 24u64;
+            self.list.CopyBufferRegion(mapped, 4, card, 4, note_bytes);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -9262,6 +9281,18 @@ impl Meter {
         late_line(frames);
         crate::queue::behind_line(frames);
         card_clock_line(frames, ms);
+        #[cfg(feature = "diagnostics")]
+        {
+            let asked = &crate::indirect::EXEMPT_ASKED;
+            let [over, largest, tag] = [0, 1, 2].map(|i| asked[i].swap(0, Ordering::Relaxed));
+            if crate::indirect::bounded_check_enabled() || over > 0 {
+                tracing::info!(
+                    "indirect bounded check (<= 65535 per axis): {:.2}/frame over limit, max_x={largest}, tag={}",
+                    over as f64 / frames,
+                    if over == 0 { "none".to_owned() } else { format!("{tag:08x}") },
+                );
+            }
+        }
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);

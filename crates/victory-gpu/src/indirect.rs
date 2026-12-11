@@ -51,8 +51,10 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 1: the records are a
     // window clamped ahead of their draws: one that asks for more than can
-    // run is left empty and costs nothing.
+    // run is left empty and costs nothing. Bit 3 (8): diagnostics check of
+    // one direct bounded record (writes budget words 7..9 only).
     uint has_count;
+    // (In the check: the program's 32-bit hash prefix tag.)
     uint count_offset;
 };
 ByteAddressBuffer src_args : register(t0);
@@ -80,6 +82,18 @@ groupshared uint all_asked;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if ((has_count & 8u) != 0) {
+        if (id.x == 0) {
+            uint3 given = src_args.Load3(args_offset);
+            uint was;
+            if (max(given.x, max(given.y, given.z)) > 65535u) {
+                budget.InterlockedAdd(28, 1u, was);
+                budget.InterlockedMax(36, count_offset, was);
+            }
+            budget.InterlockedMax(32, given.x, was);
+        }
+        return;
+    }
     uint eff_count = records;
     bool ahead = (has_count & 2u) != 0;
     if ((has_count & 1u) != 0) {
@@ -627,6 +641,7 @@ const BOUNDED_COMPUTE: &[&str] = &[
     "5d6ccbb896943e8f", // NearPlaneTileClassificationSingleRender
     "5e197ce95da2d6ad", // GatherRaymarchedLocalLightsClassified22
     "63381c3250b287fa", // SpatialFilter_Std
+    "660814153af43185", // CS_UpdateParticles
     "6697dff15287e544", // GatherRaymarchedLocalLightsClassified16
     "6f47c21364591991", // NearPlaneTileClassificationSingleRender_BoundsCheck
     "7398df71d31fc190", // GatherRaymarchedLocalLightsClassified4
@@ -647,6 +662,7 @@ const BOUNDED_COMPUTE: &[&str] = &[
     "9146291b38ea9ce1", // BatchCullInitArgs
     "915ed81ea580a276", // Gather_Classified_3
     "919bafe017d59512", // Gather_Classified_11
+    "922e1d0ee1e19a85", // CS_ShadowRenderTiledCascadesAlphaCB
     "95233550c259a69e", // GatherRaymarchedLocalLightsClassified31
     "962a7cfc5520cf4f", // GatherRaymarchedLocalLightsClassified7
     "982f3cccd5c04294", // ReconstructRaymarchClassifiedNoAlpha
@@ -662,9 +678,12 @@ const BOUNDED_COMPUTE: &[&str] = &[
     "b90ad53ea8b086b0", // GatherRaymarchedLocalLightsClassified26
     "bba90b2f0ff2eada", // Gather_Classified_9
     "bc6ca78d5425c179", // Gather_Classified_1
+    "be6ce5d849d51127", // CS_ShadowRenderTiledCascadesCB
     "c33149466b5352ed", // Gather_Classified_28
     "c5c4a7e31b5aa399", // GatherRaymarchedLocalLightsClassified27
     "c7feccae4e01e454", // Gather_Classified_0
+    "c9da71da40af2e28", // ptfx_CS_PreRenderSprite
+    "cabb87599722e59a", // ptfx_CS_lightAtlas_NonLocalLights_Sprite
     "ce30cb330ef34306", // Gather_Classified_10
     "d1934235b4c1a802", // GatherRaymarchedLocalLightsClassified17
     "d6328cc01ebc6026", // FillTileSingleRender_BoundsCheck
@@ -680,6 +699,7 @@ const BOUNDED_COMPUTE: &[&str] = &[
     "e71c92f2a86c8760", // GatherRaymarchedLocalLightsClassified24
     "e8dae012dd07a9ba", // BatchCullMeshlets_ParaboloidShadows_Prev
     "ede59e0c382bd4d9", // Gather_Classified_30
+    "f8f50ab85e7b10bb", // CS_DrawBatch
     "fb251bdc3c450bd3", // GatherRaymarchedLocalLightsClassified25
     "fc5e66f8f873d3bb", // BatchCullMeshlets_Prev
     "ff6fdf23ce0b9048", // SpatialFilter
@@ -691,6 +711,66 @@ pub(crate) fn is_bounded_compute(hash: &str) -> bool {
         std::env::var_os("VICTORY_INDIRECT_DIRECT_BOUNDED").is_none_or(|v| v != "0")
     });
     on && BOUNDED_COMPUTE.binary_search(&hash).is_ok()
+}
+
+/// Diagnostics (`VICTORY_BOUNDED_CHECK=1`): records a single-thread check
+/// of a [`BOUNDED_COMPUTE`] record (`over_count`, `max_x`, `tag` in budget
+/// words 7..=9). Ported from CNF Larp (`record_check`, GPL-3.0-or-later).
+#[cfg(feature = "diagnostics")]
+pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn bounded_check_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BOUNDED_CHECK").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn record_check(
+    list: &HostList,
+    (src, src_offset): (&ID3D12Resource, u64),
+    tag: u32,
+) -> bool {
+    let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else {
+        return false;
+    };
+    let (Some(c), Some(budget)) = (clamp(), list.budget()) else {
+        return false;
+    };
+    // SAFETY: live D3D12 buffer resource.
+    let base = unsafe { src.GetGPUVirtualAddress() };
+    let (src_gpu, args_offset) = match src_offset
+        .checked_add(bytes)
+        .filter(|&end| end <= u64::from(u32::MAX))
+    {
+        Some(_) => (base, src_offset as u32),
+        None => {
+            let Some(rebased) = base.checked_add(src_offset) else {
+                return false;
+            };
+            (rebased, 0)
+        }
+    };
+    if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+        return false;
+    }
+    let constants = [2u32, 12, 1, args_offset, 8u32, tag];
+    // SAFETY: an open list; our root signature and pipeline; the record's
+    // buffer and the list's budget words are live. Only budget words 7..=9
+    // are updated by atomics.
+    unsafe {
+        let l = &list.list;
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, src_gpu);
+        l.SetComputeRootUnorderedAccessView(3, budget);
+        l.SetComputeRootUnorderedAccessView(4, budget);
+        l.Dispatch(1, 1, 1);
+    }
+    true
 }
 
 /// Returns how [`barrier_groups`] must not override: tests check `BOUNDED_COMPUTE`.
@@ -3244,7 +3324,17 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     fn bounded_compute_table_is_sorted_and_excludes_over_shaders() {
         let list = bounded_compute_list();
         assert!(list.is_sorted(), "BOUNDED_COMPUTE must stay sorted for binary search");
-        for known in ["776d835da5ffa646", "8bbcbda6008eaa37", "9146291b38ea9ce1"] {
+        for known in [
+            "660814153af43185",
+            "776d835da5ffa646",
+            "8bbcbda6008eaa37",
+            "9146291b38ea9ce1",
+            "922e1d0ee1e19a85",
+            "be6ce5d849d51127",
+            "c9da71da40af2e28",
+            "cabb87599722e59a",
+            "f8f50ab85e7b10bb",
+        ] {
             assert!(is_bounded_compute(known), "expected bounded hash {known}");
         }
         for over in ["2dc364df5d3278b8", "940c2635dc1312f4", "0ea6fac38d096770", "unknown_hash"] {

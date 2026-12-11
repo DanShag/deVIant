@@ -5736,6 +5736,22 @@ impl State {
         // verified bounded compute dispatches which read the refreshed copy directly.
         let batch = if direct_bounded {
             args.refresh(list, arguments, len);
+            #[cfg(feature = "diagnostics")]
+            if crate::indirect::bounded_check_enabled() {
+                let tag = p
+                    .stages
+                    .first()
+                    .and_then(|s| s.shader.hash.get(..8))
+                    .and_then(|s| u32::from_str_radix(s, 16).ok());
+                if crate::indirect::record_check(
+                    list,
+                    (&args.buffer, args.offset(arguments)),
+                    tag.unwrap_or(u32::MAX),
+                ) {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
+            }
             self.window = None;
             Some((args.buffer.clone(), args.offset(arguments)))
         } else if batches() > 0 && max == 1 && count.is_none() {

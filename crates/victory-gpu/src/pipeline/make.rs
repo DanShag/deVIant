@@ -67,7 +67,11 @@ fn skip_activate_from(val: Option<&std::ffi::OsStr>) -> bool {
 fn is_unbuilt_rt_indirect_hash(hash: &str) -> bool {
     matches!(
         hash,
-        "f22a76fcb967ee59" | "b58eb3ca6ee46427" | "f607780aa8e502d0"
+        "cb6adcc6da2613ff" // CS_ScreenProbes_EvaluateRayRequests_RayBinning
+            | "14264103296aa43a" // CS_Primary_RegisterAllocationRequests
+            | "f22a76fcb967ee59"
+            | "b58eb3ca6ee46427"
+            | "f607780aa8e502d0"
     )
 }
 
@@ -690,6 +694,8 @@ mod tests {
 
     #[test]
     fn unbuilt_rt_indirect_hashes_match_only_known_targets() {
+        assert!(is_unbuilt_rt_indirect_hash("cb6adcc6da2613ff"));
+        assert!(is_unbuilt_rt_indirect_hash("14264103296aa43a"));
         assert!(is_unbuilt_rt_indirect_hash("f22a76fcb967ee59"));
         assert!(is_unbuilt_rt_indirect_hash("b58eb3ca6ee46427"));
         assert!(is_unbuilt_rt_indirect_hash("f607780aa8e502d0"));
