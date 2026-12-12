@@ -74,6 +74,12 @@ pub(crate) struct Shader {
     #[cfg(windows)]
     no_gs_pixel: OnceLock<Result<Vec<u8>, String>>,
     #[cfg(windows)]
+    phone_screen_pixel: OnceLock<Result<Vec<u8>, String>>,
+    #[cfg(windows)]
+    phone_screen_no_gs_pixel: OnceLock<Result<Vec<u8>, String>>,
+    #[cfg(windows)]
+    phone_screen_triangle_pixel: OnceLock<Result<Vec<u8>, String>>,
+    #[cfg(windows)]
     expanded_mesh: OnceLock<Result<victory_shader::emit::MeshExpansion, String>>,
     #[cfg(windows)]
     corner_mesh: OnceLock<Result<victory_shader::emit::MeshCorner, String>>,
@@ -136,6 +142,12 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 triangle_pixel: OnceLock::new(),
                 #[cfg(windows)]
                 no_gs_pixel: OnceLock::new(),
+                #[cfg(windows)]
+                phone_screen_pixel: OnceLock::new(),
+                #[cfg(windows)]
+                phone_screen_no_gs_pixel: OnceLock::new(),
+                #[cfg(windows)]
+                phone_screen_triangle_pixel: OnceLock::new(),
                 #[cfg(windows)]
                 expanded_mesh: OnceLock::new(),
                 #[cfg(windows)]
@@ -235,6 +247,27 @@ impl Shader {
     pub(crate) fn no_gs_pixel(&self) -> Result<&[u8], &str> {
         self.no_gs_pixel
             .get_or_init(|| crate::shader_cache::no_gs_pixel(&self.container))
+            .as_deref()
+            .map_err(String::as_str)
+    }
+
+    pub(crate) fn phone_screen_pixel(&self) -> Result<&[u8], &str> {
+        self.phone_screen_pixel
+            .get_or_init(|| crate::shader_cache::phone_screen_pixel(&self.container))
+            .as_deref()
+            .map_err(String::as_str)
+    }
+
+    pub(crate) fn phone_screen_no_gs_pixel(&self) -> Result<&[u8], &str> {
+        self.phone_screen_no_gs_pixel
+            .get_or_init(|| crate::shader_cache::phone_screen_no_gs_pixel(&self.container))
+            .as_deref()
+            .map_err(String::as_str)
+    }
+
+    pub(crate) fn phone_screen_triangle_pixel(&self) -> Result<&[u8], &str> {
+        self.phone_screen_triangle_pixel
+            .get_or_init(|| crate::shader_cache::phone_screen_triangle_pixel(&self.container))
             .as_deref()
             .map_err(String::as_str)
     }

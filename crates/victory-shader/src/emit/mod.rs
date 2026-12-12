@@ -417,16 +417,26 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    translate_inner(container, false)
+}
+
+/// Variant of [`translate`] that enables the daytime phone-screen emissive
+/// scaling patch for the `5cbcffe7dfa18da4` + `909d7b7af414d9e0` phone pair.
+pub fn translate_dxbc_phone_screen(container: &[u8]) -> Result<HostShader, ShaderError> {
+    translate_inner(container, true)
+}
+
+fn translate_inner(container: &[u8], phone_patch: bool) -> Result<HostShader, ShaderError> {
+    match translate_plain(container, phone_patch) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
-            lower::with_first_half_pairs(|| translate_plain(container))
+            lower::with_first_half_pairs(|| translate_plain(container, phone_patch))
         }
         other => other,
     }
 }
 
-fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
-    with_program(container, emit)
+fn translate_plain(container: &[u8], phone_patch: bool) -> Result<HostShader, ShaderError> {
+    with_program_options(container, phone_patch, emit)
 }
 
 /// Translate a mesh program to a compute meshlet writer and a vertex puller.
@@ -446,6 +456,16 @@ pub fn translate_mesh_corner(container: &[u8]) -> Result<MeshCorner, ShaderError
 fn with_program<T>(container: &[u8], run: impl FnOnce(
     &Container, &NativeProgram, &ir::Program, &structure::Structured, &io::Io, &resource::Resources,
 ) -> Result<T, ShaderError>) -> Result<T, ShaderError> {
+    with_program_options(container, false, run)
+}
+
+fn with_program_options<T>(
+    container: &[u8],
+    phone_patch: bool,
+    run: impl FnOnce(
+        &Container, &NativeProgram, &ir::Program, &structure::Structured, &io::Io, &resource::Resources,
+    ) -> Result<T, ShaderError>,
+) -> Result<T, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -463,7 +483,7 @@ fn with_program<T>(container: &[u8], run: impl FnOnce(
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    let p = crate::spill::build(&native)?;
+    let p = crate::spill::build_with(&native, phone_patch)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);

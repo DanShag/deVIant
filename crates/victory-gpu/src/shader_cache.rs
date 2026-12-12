@@ -159,6 +159,36 @@ pub(crate) fn no_gs_pixel(container: &[u8]) -> Result<Vec<u8>, String> {
     })
 }
 
+/// Pixel shader with the daytime phone-screen emissive scaling patch enabled,
+/// cached under its own key (`"phone-ps-v1"`) separately from general shaders.
+pub(crate) fn phone_screen_pixel(container: &[u8]) -> Result<Vec<u8>, String> {
+    cached_pixel(container, b"phone-ps-v1", |c| {
+        victory_shader::emit::translate_dxbc_phone_screen(c).map_err(|e| e.to_string())
+    })
+}
+
+/// Daytime phone-screen pixel shader with `SV_Barycentrics` lowered without GS,
+/// cached under `"phone-no-gs-ps-v1"`.
+pub(crate) fn phone_screen_no_gs_pixel(container: &[u8]) -> Result<Vec<u8>, String> {
+    cached_pixel(container, b"phone-no-gs-ps-v1", |c| {
+        victory_shader::emit::with_no_gs_barycentrics(|| {
+            victory_shader::emit::translate_dxbc_phone_screen(c)
+        })
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// Daytime phone-screen pixel shader with GS triangle-corner barycentric inputs,
+/// cached under `"phone-tri-ps-v1"`.
+pub(crate) fn phone_screen_triangle_pixel(container: &[u8]) -> Result<Vec<u8>, String> {
+    cached_pixel(container, b"phone-tri-ps-v1", |c| {
+        victory_shader::emit::with_triangle_inputs(|| {
+            victory_shader::emit::translate_dxbc_phone_screen(c)
+        })
+        .map_err(|e| e.to_string())
+    })
+}
+
 /// Single-pass corner vertex shader lowered from a mesh program, cached under
 /// its own key (`"mesh corner vs"`).
 pub(crate) fn corner_mesh(container: &[u8]) -> Result<MeshCorner, String> {

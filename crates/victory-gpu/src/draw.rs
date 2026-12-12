@@ -1132,6 +1132,30 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// Serializes the per-frame bindless heap pass and publishes the frame stamp
+/// only after descriptor updates and refresh requests are recorded (ported
+/// from `larp #5504` / `skuza/vodka`, GPL-3.0-or-later).
+struct HeapPass<'a> {
+    completed: &'a AtomicU64,
+    stamp: u64,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> HeapPass<'a> {
+    fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
+        let stamp = frame.saturating_add(1);
+        if completed.load(Ordering::Acquire) >= stamp {
+            return None;
+        }
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+    }
+
+    fn finish(self) {
+        self.completed.store(self.stamp, Ordering::Release);
+    }
+}
+
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
@@ -2428,10 +2452,13 @@ impl State {
         // frame (2026-11-24, run 11).
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
+        // Publish the frame stamp only after all descriptor updates and refresh
+        // requests are recorded so concurrent list recorders on the same frame
+        // never skip the pass before refreshes are queued (larp #5504 / skuza/vodka).
         let frame = crate::frame::current();
-        if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+        let Some(heap_pass) = HeapPass::begin(&host.buffer_frame, &host.buffer_pass_lock, frame) else {
             return Some(gpu);
-        }
+        };
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
@@ -2454,6 +2481,7 @@ impl State {
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
         let _ = self.heap_textures(list, heap, host, None);
+        heap_pass.finish();
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -3809,8 +3837,12 @@ impl State {
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{
-            AIR, DEPTH, LIGHT, PARTICLE_LIGHT, RADIANCE, REFLECTION, Role, SPECULAR, SPECULAR_PACKED, Views,
+            AIR, DEPTH, LIGHT, MISS_ALPHA, MISS_LIGHT, MISS_OPAQUE, PARTICLE_LIGHT, RADIANCE, REFLECTION, Role,
+            SPECULAR, SPECULAR_PACKED, Views,
         };
+        if role == Role::Miss && !matches!(self.miss_layer(p), MISS_OPAQUE | MISS_ALPHA) {
+            return false;
+        }
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3824,7 +3856,7 @@ impl State {
             Role::Air => AIR,
             Role::Reflection => REFLECTION,
             Role::Particles => PARTICLE_LIGHT,
-            Role::Miss => return false,
+            Role::Miss => MISS_LIGHT,
         };
         let image = self.bound_table_entry(t, heap, ResourceType::Uav, at);
         let depth = match role {
@@ -5615,7 +5647,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and alpha surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque and alpha surfaces (VICTORY_RAYMISS_SKIP=1)");
             return false;
         }
         if kind == MESH && self.far_shadow_mesh() {
@@ -7579,5 +7611,38 @@ mod record_hash_tests {
         assert!(!super::is_far_shadow_cascade_cell((512, 512), &vp(0.0, 0.0, 512.0), 0));
         // Color+depth or unset depth-only size is never treated as shadow cascade.
         assert!(!super::is_far_shadow_cascade_cell((0, 0), &vp(0.0, 1536.0, 768.0), 0));
+    }
+
+    #[test]
+    fn heap_pass_publishes_stamp_only_after_finish() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering}};
+
+        let done = Arc::new(AtomicU64::new(0));
+        let lock = Arc::new(Mutex::new(()));
+        let marker = Arc::new(AtomicUsize::new(0));
+
+        let pass = super::HeapPass::begin(&done, &lock, 0).expect("initial frame pass must run");
+        let done2 = Arc::clone(&done);
+        let lock2 = Arc::clone(&lock);
+        let marker2 = Arc::clone(&marker);
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered2 = Arc::clone(&entered);
+
+        let waiter = std::thread::spawn(move || {
+            entered2.store(true, Ordering::Release);
+            let res = super::HeapPass::begin(&done2, &lock2, 0);
+            assert!(res.is_none(), "concurrent thread on same frame must skip after finish");
+            assert_eq!(marker2.load(Ordering::Acquire), 42, "concurrent thread must observe completed work");
+        });
+
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        marker.store(42, Ordering::Release);
+        pass.finish();
+        waiter.join().expect("waiter thread");
+
+        assert!(super::HeapPass::begin(&done, &lock, 1).is_some(), "next frame pass must run");
     }
 }

@@ -255,12 +255,16 @@ fn apply_phone_patches(code: &mut [u8]) {
 }
 
 impl NativeProgram {
-    /// The code with each render target's export patched for its full
-    /// 32-bit format, so exports carry the shader's values unconverted (as
-    /// the console does at pipeline creation for that format).
-    pub fn patched_code(&self) -> Vec<u8> {
+    /// Returns the program code with render-target exports patched.
+    ///
+    /// The daytime phone-screen emissive boost (`909d7b7af414d9e0`) is applied
+    /// only when `phone_patch` is `true` so non-phone shaders sharing that pixel
+    /// hash (such as car taillights) keep original console brightness.
+    pub fn patched_code_for(&self, phone_patch: bool) -> Vec<u8> {
         let mut code = self.code.clone();
-        patch_known_code(&mut code);
+        if phone_patch {
+            patch_known_code(&mut code);
+        }
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;
@@ -270,6 +274,13 @@ impl NativeProgram {
             }
         }
         code
+    }
+
+    /// The code with each render target's export patched for its full
+    /// 32-bit format, so exports carry the shader's values unconverted (as
+    /// the console does at pipeline creation for that format).
+    pub fn patched_code(&self) -> Vec<u8> {
+        self.patched_code_for(false)
     }
 }
 
@@ -1345,6 +1356,7 @@ mod tests {
             code: vec![0xAA; 7040],
         };
         assert_eq!(unrelated.patched_code(), vec![0xAA; 7040]);
+        assert_eq!(unrelated.patched_code_for(true), vec![0xAA; 7040]);
 
         let mut patched = vec![0u8; 7040];
         apply_phone_patches(&mut patched);

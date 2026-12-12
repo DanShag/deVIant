@@ -629,7 +629,18 @@ impl HostPipeline {
             false
         };
         let state = g.describe();
-        if mesh.is_some() {
+        if let Some(mesh_shader) = mesh {
+            let ps_bytecode = stages
+                .get(1)
+                .filter(|(ps, _)| is_phone_screen_pair(&mesh_shader.hash, &ps.hash))
+                .and_then(|(ps, _)| ps.phone_screen_pixel().ok())
+                .map_or_else(
+                    || code(1),
+                    |dxil| D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: dxil.as_ptr().cast(),
+                        BytecodeLength: dxil.len(),
+                    },
+                );
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
@@ -637,10 +648,10 @@ impl HostPipeline {
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&code(0)), &code_bytes(&ps_bytecode)],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, code(0), ps_bytecode, g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
@@ -680,7 +691,7 @@ impl HostPipeline {
                 .is_some_and(|t| victory_shader::emit::needs_barycentrics(&t.host.dxil))
         {
             let orig_bytes = code_bytes(&ps_orig);
-            let (resolved_ps, gs) = match resolve_barycentric_pixel(host, vs, Some(ps_shader), &orig_bytes) {
+            let (resolved_ps, gs) = match resolve_barycentric_pixel(host, vs, Some(ps_shader), &orig_bytes, false) {
                 Ok(resolved) => resolved,
                 Err(error) => {
                     tracing::warn!(%error, ?shaders, "no host pixel/geometry shader for barycentrics");
@@ -997,6 +1008,7 @@ fn resolve_barycentric_pixel<'a>(
     vs: &[u8],
     pixel: Option<&'a Arc<Shader>>,
     ps: &'a [u8],
+    phone_screen: bool,
 ) -> Result<(&'a [u8], Option<Vec<u8>>), String> {
     use victory_shader::emit::{needs_barycentrics, triangle_inputs_gs};
     if !(host.triangle_inputs && needs_barycentrics(ps)) {
@@ -1004,12 +1016,21 @@ fn resolve_barycentric_pixel<'a>(
     }
     let ps_shader = pixel.ok_or("no pixel shader")?;
     if no_gs_barycentrics_enabled() {
-        match ps_shader.no_gs_pixel() {
+        let no_gs = if phone_screen {
+            ps_shader.phone_screen_no_gs_pixel()
+        } else {
+            ps_shader.no_gs_pixel()
+        };
+        match no_gs {
             Ok(no_gs) => return Ok((no_gs, None)),
             Err(e) => tracing::info!(?pixel, reason = %e, "no-gs barycentrics fell back to triangle GS"),
         }
     }
-    let ps = ps_shader.triangle_pixel()?;
+    let ps = if phone_screen {
+        ps_shader.phone_screen_triangle_pixel()?
+    } else {
+        ps_shader.triangle_pixel()?
+    };
     let gs = triangle_inputs_gs(vs, ps)
         .map_err(|e| e.to_string())?
         .ok_or("mesh pixel shader did not declare its corner inputs")?;
@@ -1021,16 +1042,26 @@ fn corner_mesh_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_MESH_CORNER").is_none_or(|v| v != "0"))
 }
 
+const PHONE_MESH_HASH: &str = "5cbcffe7dfa18da4";
+const PHONE_PIXEL_HASH: &str = "909d7b7af414d9e0";
+
+fn is_phone_screen_pair(mesh_hash: &str, pixel_hash: &str) -> bool {
+    mesh_hash == PHONE_MESH_HASH && pixel_hash == PHONE_PIXEL_HASH
+}
+
 fn mesh_pixel_and_gs<'a>(
     host: &crate::host::Host,
     vertex_dxil: &[u8],
+    mesh_hash: &str,
     pixel: Option<&'a Arc<Shader>>,
 ) -> Result<(&'a [u8], Option<Vec<u8>>), String> {
+    let phone_screen = pixel.is_some_and(|ps| is_phone_screen_pair(mesh_hash, &ps.hash));
     let ps = match pixel {
+        Some(ps) if phone_screen => ps.phone_screen_pixel()?,
         Some(ps) => &ps.translated().ok_or("mesh pixel shader did not translate")?.host.dxil[..],
         None => &[],
     };
-    resolve_barycentric_pixel(host, vertex_dxil, pixel, ps)
+    resolve_barycentric_pixel(host, vertex_dxil, pixel, ps, phone_screen)
 }
 
 fn mesh_graphics_pso(
@@ -1080,7 +1111,7 @@ fn corner_mesh_pipeline(
     {
         return Err("corner mesh vertex changed the title's mesh bindings".into());
     }
-    let (ps, gs) = mesh_pixel_and_gs(host, &m.vertex.dxil, pixel)?;
+    let (ps, gs) = mesh_pixel_and_gs(host, &m.vertex.dxil, &mesh.hash, pixel)?;
     let mut root_stages = vec![(mesh, D3D12_SHADER_VISIBILITY_VERTEX)];
     root_stages.extend(pixel.map(|p| (p, D3D12_SHADER_VISIBILITY_PIXEL)));
     let (root, root_blob, stages, _) =
@@ -1151,7 +1182,7 @@ fn expanded_mesh_pipeline(
         || unsafe { host.device.CreateComputePipelineState(&cs_desc) })
         .map_err(|e| e.to_string())?;
 
-    let (ps, gs) = mesh_pixel_and_gs(host, &m.vertex.dxil, pixel)?;
+    let (ps, gs) = mesh_pixel_and_gs(host, &m.vertex.dxil, &mesh.hash, pixel)?;
     let raster_stages: Vec<_> = pixel.into_iter().map(|p| (p, D3D12_SHADER_VISIBILITY_PIXEL)).collect();
     let (root, root_blob, stages, srv) = pipeline_root(host, &raster_stages, false,
         Some((D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_SHADER_VISIBILITY_VERTEX)))
@@ -2205,5 +2236,13 @@ mod tests {
         dedup_static_sampler_max_lod(&mut low);
         assert_eq!(low[0].MaxLOD, 0.0);
         assert_eq!(low[1].MaxLOD, 0.0);
+    }
+
+    #[test]
+    fn phone_screen_pair_matches_only_phone_mesh_and_pixel() {
+        assert!(super::is_phone_screen_pair("5cbcffe7dfa18da4", "909d7b7af414d9e0"));
+        assert!(!super::is_phone_screen_pair("6aeaab055afc4bff", "909d7b7af414d9e0"));
+        assert!(!super::is_phone_screen_pair("5cbcffe7dfa18da4", "6aeaab055afc4bff"));
+        assert!(!super::is_phone_screen_pair("", "909d7b7af414d9e0"));
     }
 }

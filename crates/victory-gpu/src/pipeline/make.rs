@@ -46,6 +46,8 @@ pub(crate) struct Pending {
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
+    /// Uses a mesh shader stage (subject to async compilation wait budget after load).
+    mesh: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
 }
@@ -67,12 +69,23 @@ fn skip_activate_from(val: Option<&std::ffi::OsStr>) -> bool {
 fn is_unbuilt_rt_indirect_hash(hash: &str) -> bool {
     matches!(
         hash,
-        "cb6adcc6da2613ff" // CS_ScreenProbes_EvaluateRayRequests_RayBinning
-            | "14264103296aa43a" // CS_Primary_RegisterAllocationRequests
-            | "f22a76fcb967ee59"
+        "f22a76fcb967ee59"
             | "b58eb3ca6ee46427"
             | "f607780aa8e502d0"
     )
+}
+
+fn is_screen_probe_ray_request_hash(hash: &str) -> bool {
+    matches!(
+        hash,
+        "cb6adcc6da2613ff" // CS_ScreenProbes_EvaluateRayRequests_RayBinning
+            | "14264103296aa43a" // CS_Primary_RegisterAllocationRequests
+    )
+}
+
+fn skip_screen_probe_rays() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| std::env::var_os("VICTORY_SKIP_SCREEN_PROBE_RAYS").is_some_and(|v| v == "1"))
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -95,6 +108,14 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
             .any(|s| s.stage == "compute" && is_unbuilt_rt_indirect_hash(&s.hash))
     {
         return Some("reads unbuilt RT structures without BVH, left out");
+    }
+    if skip_rt
+        && skip_screen_probe_rays()
+        && shaders
+            .iter()
+            .any(|s| s.stage == "compute" && is_screen_probe_ray_request_hash(&s.hash))
+    {
+        return Some("screen-probe ray request pass without BVH, left out (VICTORY_SKIP_SCREEN_PROBE_RAYS=1)");
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate = *SKIP_ACTIVATE_RAYS
@@ -139,10 +160,12 @@ impl Pending {
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
+        let mesh = shaders.iter().any(|s| s.stage == "mesh");
         let left_out = left_out(&shaders);
         Pending {
             screen,
             scene_input,
+            mesh,
             left_out,
             shaders,
             graphics,
@@ -296,10 +319,48 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Async wait cap per frame for in-world mesh pipelines (`VICTORY_ASYNC_MESH_WAIT_MS`,
+/// default 20 ms) so new city/crash mesh shaders compile on workers without 500 ms+ hitches.
+fn async_mesh_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_ASYNC_MESH_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(20);
+        tracing::info!(millis, "in-world async mesh pipeline wait budget per frame");
+        Duration::from_millis(millis)
+    })
+}
+
+fn effective_wait_budget(
+    screen: bool,
+    mesh: bool,
+    frame: u64,
+    screen_b: Duration,
+    default_b: Duration,
+    async_mesh_b: Duration,
+) -> Duration {
+    if screen {
+        screen_b
+    } else if mesh && frame >= 1500 {
+        async_mesh_b
+    } else {
+        default_b
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let budget = effective_wait_budget(
+        screen,
+        p.mesh,
+        frame,
+        screen_budget(),
+        wait_budget(),
+        async_mesh_budget(),
+    );
     if budget.is_zero() {
         return;
     }
@@ -694,12 +755,26 @@ mod tests {
 
     #[test]
     fn unbuilt_rt_indirect_hashes_match_only_known_targets() {
-        assert!(is_unbuilt_rt_indirect_hash("cb6adcc6da2613ff"));
-        assert!(is_unbuilt_rt_indirect_hash("14264103296aa43a"));
+        assert!(!is_unbuilt_rt_indirect_hash("cb6adcc6da2613ff"));
+        assert!(!is_unbuilt_rt_indirect_hash("14264103296aa43a"));
+        assert!(is_screen_probe_ray_request_hash("cb6adcc6da2613ff"));
+        assert!(is_screen_probe_ray_request_hash("14264103296aa43a"));
+        assert!(!is_screen_probe_ray_request_hash("f22a76fcb967ee59"));
         assert!(is_unbuilt_rt_indirect_hash("f22a76fcb967ee59"));
         assert!(is_unbuilt_rt_indirect_hash("b58eb3ca6ee46427"));
         assert!(is_unbuilt_rt_indirect_hash("f607780aa8e502d0"));
         assert!(!is_unbuilt_rt_indirect_hash("191ecaed66eea3b1"));
         assert!(!is_unbuilt_rt_indirect_hash(""));
+    }
+
+    #[test]
+    fn effective_wait_budget_caps_in_world_mesh_pipelines_without_throttling_screens_or_load() {
+        let s = Duration::from_millis(10_000);
+        let d = Duration::from_millis(500);
+        let m = Duration::from_millis(20);
+        assert_eq!(effective_wait_budget(true, false, 2000, s, d, m), s);
+        assert_eq!(effective_wait_budget(false, true, 1200, s, d, m), d);
+        assert_eq!(effective_wait_budget(false, true, 1500, s, d, m), m);
+        assert_eq!(effective_wait_budget(false, false, 2000, s, d, m), d);
     }
 }

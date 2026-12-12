@@ -112,6 +112,8 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where screen-space reflections are written (`CS_ResolveScreenSpace`).
 pub(crate) const REFLECTION: (u8, u32) = (1, 128);
+/// Where `CS_RayMiss` writes sky radiance for missed rays (half-res `R11G11B10_FLOAT`).
+pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
 /// Where the particle light atlas is written (`ptfx_CS_lightAtlas*`, R9G9B9E5 as uint).
 pub(crate) const PARTICLE_LIGHT: (u8, u32) = (1, 104);
 /// The reflections' miss program's first root constant: which surfaces its rays are of.
@@ -181,13 +183,24 @@ pub(crate) fn particles_on() -> bool {
     particles() > 0.0
 }
 
+fn skip_sky_miss_from(skip: Option<&std::ffi::OsStr>, keep: Option<&std::ffi::OsStr>) -> bool {
+    if keep.is_some_and(|v| v == "1") {
+        return false;
+    }
+    skip.is_some_and(|v| v == "1") && !crate::pipeline::builder_runs()
+}
+
 /// Whether opaque and alpha surfaces' sky-miss pass (`CS_RayMiss`) is left out
-/// without BVH so interiors keep screen-space reflections without sky glare
-/// (`VICTORY_RAYMISS_KEEP=1` runs it). Ported from CNF Larp / VIctory-Hydra (GPL-3.0-or-later).
+/// without BVH (`VICTORY_RAYMISS_SKIP=1`, default off so outdoor cars/asphalt
+/// keep native sky reflections; `VICTORY_RAYMISS_KEEP=1` forces it on).
 pub(crate) fn skip_sky_miss() -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    let keep = *KEEP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP").is_some_and(|v| v == "1"));
-    !keep && !crate::pipeline::builder_runs()
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| {
+        skip_sky_miss_from(
+            std::env::var_os("VICTORY_RAYMISS_SKIP").as_deref(),
+            std::env::var_os("VICTORY_RAYMISS_KEEP").as_deref(),
+        )
+    })
 }
 
 fn parse_factor(var: &str, default: f32, max: f32) -> f32 {
@@ -502,14 +515,20 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     found = (any(isnan(found)) || any(isinf(found))) ? 0.0 : max(found, 0.0);
     if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
+    float indoor = cells[CELLS].a > 0.0 ? 1.0 - smoothstep(0.12, 0.35, cells[2 * CELLS + 1].a) : 0.0;
     float3 was = unpack(light[p]);
     was = (any(isnan(was)) || any(isinf(was))) ? 0.0 : max(was, 0.0);
-    // Magenta/violet/blue garbage left in unbuilt screen-probe history.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
-    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    if (chroma_scrub != 0) {
-        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
-        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+    // Always scrub impossible magenta probe garbage; gate blue/green/cyan
+    // suppression on `indoor` so exterior shadows retain natural blue sky GI.
+    if (was.g < 0.35 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (indoor > 0.05) {
+        bool bad_chroma = was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02;
+        if (chroma_scrub != 0) {
+            bad_chroma = bad_chroma
+                || (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02)
+                || (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02);
+        }
+        if (bad_chroma) was = lerp(was, 0.0, indoor);
     }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory. Tighten the ceiling near
@@ -531,7 +550,7 @@ float3 filter_reflection(uint2 xy, uint w, uint h, float3 c, inout bool changed)
     float3 seen_there = sample_seen_there((float2(xy) + 0.5) / float2(w, h));
     float3 avg = cells[CELLS].rgb;
     float4 room_in = cells[2 * CELLS + 1];
-    float indoor = 1.0 - smoothstep(0.12, 0.35, room_in.a);
+    float indoor = cells[CELLS].a > 0.0 ? 1.0 - smoothstep(0.12, 0.35, room_in.a) : 0.0;
     float room_luma = dot(avg, LUMA);
     float seen_luma = dot(seen_there, LUMA);
     float3 near_avg = room_in.rgb;
@@ -542,7 +561,7 @@ float3 filter_reflection(uint2 xy, uint w, uint h, float3 c, inout bool changed)
     float3 out_room = seen_luma > room_luma ? seen_there : avg;
     float3 in_room = seen_luma < near_luma ? seen_there : near_avg;
     float3 room = lerp(out_room, in_room, indoor);
-    float eff_refl = lerp(refl, min(refl, 0.25), indoor);
+    float eff_refl = lerp(refl, min(refl, 0.10), indoor);
     float cap = constant > 0.0 ? constant : max(ref_luma * eff_refl, 1e-6);
 
     if (indoor > 0.0 && constant == 0.0) {
@@ -551,17 +570,19 @@ float3 filter_reflection(uint2 xy, uint w, uint h, float3 c, inout bool changed)
         float room_rg = max(near_avg.r, near_avg.g);
         float room_blue = saturate((near_avg.b - room_rg) / max(near_avg.b, 1e-4));
         float sky_tint = saturate((blue_excess - room_blue) * 3.0) * indoor;
-        if (sky_tint > 0.0) {
-            float has0 = dot(c, LUMA);
-            float near_has = max(near_luma, 1e-6);
-            float3 tinted = near_avg * (has0 / near_has);
-            c = lerp(c, tinted * 0.35, sky_tint);
+        float has0 = dot(c, LUMA);
+        float near_has = max(near_luma, 1e-6);
+        float sheen = saturate((has0 - near_has * 0.15) / max(has0, 1e-6)) * indoor;
+        float atten = max(sky_tint, sheen * 0.85);
+        if (atten > 0.0) {
+            float3 warm_room = near_avg * min(has0 / near_has, 0.35);
+            c = lerp(c, warm_room * 0.45, atten);
             changed = true;
         }
     }
     float has = dot(c, LUMA);
     if (has > cap) {
-        float t = max(saturate((has - cap) / max(has, 1e-6)), indoor * 0.85);
+        float t = max(saturate((has - cap) / max(has, 1e-6)), indoor * 0.90);
         float3 scaled = c * (cap / has);
         float room_has = dot(room, LUMA);
         float3 neutral = constant > 0.0 ? float3(1.0, 0.98, 0.94) * cap : (room_has > 1e-6 ? room * (cap / room_has) : 0.0);
@@ -627,6 +648,28 @@ void clamp_particles(uint3 at : SV_DispatchThreadID) {
     }
 }
 #endif
+
+#ifdef MISS_DAMP
+RWTexture2D<float3> reflected : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void damp_miss(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float indoor = cells[CELLS].a > 0.0 ? 1.0 - smoothstep(0.12, 0.35, cells[2 * CELLS + 1].a) : 0.0;
+    if (indoor <= 0.01) return;
+    float3 sky = reflected[at.xy];
+    sky = (any(isnan(sky)) || any(isinf(sky))) ? 0.0 : max(sky, 0.0);
+    float3 near_avg = cells[2 * CELLS + 1].rgb;
+    float near_luma = max(dot(near_avg, LUMA), 1e-6);
+    float3 room = near_avg * 0.15;
+    float cap = near_luma * 0.15;
+    float has = dot(sky, LUMA);
+    float3 clamped = has > cap ? room : min(sky, room);
+    reflected[at.xy] = lerp(sky, clamped, indoor);
+}
+#endif
 "#;
 
 /// Bytes of the cells' buffer and of the points'.
@@ -645,6 +688,7 @@ struct Pass {
     reflection: ID3D12PipelineState,
     reflection_u32: ID3D12PipelineState,
     particles: ID3D12PipelineState,
+    miss: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -679,6 +723,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let reflection = pipeline("REFLECTION", s!("clamp_reflection"))?;
     let reflection_u32 = pipeline("REFLECTION_PACKED", s!("clamp_reflection_u32"))?;
     let particles = pipeline("PARTICLES", s!("clamp_particles"))?;
+    let miss = pipeline("MISS_DAMP", s!("damp_miss"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -691,6 +736,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         reflection,
         reflection_u32,
         particles,
+        miss,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -769,7 +815,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Particles && particles() == 0.0 {
         return false;
     }
-    if role == Role::Miss {
+    if role == Role::Miss && reflection() == 0.0 {
         return false;
     }
     static SAID: Mutex<u32> = Mutex::new(0);
@@ -855,7 +901,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
                 list.clear_gpu_dirty();
             }
-            Role::Miss => unreachable!(),
+            Role::Miss => {
+                run(&pass.miss, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1, None);
+                list.clear_gpu_dirty();
+            }
         }
     }
     true
@@ -894,8 +943,16 @@ mod tests {
         assert_eq!(hue_factor(), 1.6);
         assert_eq!(night_factor(), 0.05);
         assert!(chroma_scrub());
+        assert!(!skip_sky_miss_from(None, None));
+        assert!(skip_sky_miss_from(Some(std::ffi::OsStr::new("1")), None));
+        assert!(!skip_sky_miss_from(
+            Some(std::ffi::OsStr::new("1")),
+            Some(std::ffi::OsStr::new("1"))
+        ));
         assert!(SOURCE.contains("num32BitConstants=16"));
         assert!(SOURCE.contains("float hue; float night; uint chroma_scrub;"));
+        assert!(SOURCE.contains("if (indoor > 0.05)"));
+        assert!(SOURCE.contains("void damp_miss"));
     }
 
     /// The passes compile with the system's compiler and the host takes them.
