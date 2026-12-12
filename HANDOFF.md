@@ -1,5 +1,33 @@
 # deVIant GTX 1070 Handoff
 
+## Outdoor Lighting Fix, Official AMD FSR 3.1, AVX2 SafeCopy/DXCache & Pure D3D12 MVFG (`c79f6ef`, local on `gtx1070`) (2026-12-12)
+
+- **Git state**: `gtx1070` has `11` local commits atop `origin/main` (`2a65780`: `9ff60e8`, `1e230f5`, `b741ac1`, `f69c4cc`, `19ef898`, `832b15f`, `3074dd7`, `b077576`, `6eb3c03`, `c79f6ef`, and this handoff update); unpublished (`git push` held for maintainer authorization).
+- **Implemented & verified local commits since `832b15f`**:
+  - `3074dd7` (**Phase 1 — Outdoor Sky GI, Scoped Phone Boost, Async Mesh Wait Cap & HeapPass**, `crates/victory-gpu/src/{ambient.rs,draw.rs,pipeline/make.rs,resource.rs,lib.rs}`, `crates/victory-shader/src/emit/{lower.rs,mod.rs}`, `crates/victory-gpu/src/shader_cache.rs`): restored `CS_RayMiss` default ON (`VICTORY_RAYMISS_SKIP=1` opt-in), gated blue/green/cyan `chroma_scrub` on `indoor > 0.05`, added `MISS_DAMP` indoor clamp (`Role::Miss`, `MISS_LIGHT=(1,104)`), moved `cb6adcc6da2613ff`/`14264103296aa43a` to opt-in `VICTORY_SKIP_SCREEN_PROBE_RAYS=1`, scoped daytime phone emissive boost (`909d7b7af414d9e0`) strictly to `(5cbcffe7dfa18da4, 909d7b7af414d9e0)` across normal, no-GS, triangle, and HW mesh paths so car taillights are unaffected, added `VICTORY_ASYNC_MESH_WAIT_MS=20` (`frame >= 1500`), and added `HeapPass` + `HostHeap::buffer_pass_lock`.
+  - `b077576` (**Phase 2A — Official AMD FidelityFX FSR 3.1 Upscaler via `VICTORY_FSR_PATH`**, `crates/victory-gpu/src/{ffx.rs,fsr.rs,host.rs,draw.rs,list.rs,list/thin.rs,lib.rs}`, `crates/victory-hle/src/lib.rs`, `apps/victory/src/run.rs`): intercepts `amd_fidelityfx_loader_xbox.dll` (`ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`) only when `VICTORY_FSR_PATH` contains `amd_fidelityfx_loader_dx12.dll` (zero AMD DLLs in repo; `VICTORY_FSR_SHARP=<0..1>`, leaving `VICTORY_FSR_PATH` unset preserves stock path). Eliminated the Series S software FSR4 NewBE 2x2 stochastic sun/water grid; `--release` `SARC0000` reached `12.6–13.8 FPS (72.4–79.6 ms/frame)`, `VRAM_MAX=6689 MiB` (`-179 MiB` vs Phase 1), `0` errors.
+  - `6eb3c03` (**Phase 2C-1 — AVX2 128-byte SafeCopy, NVIDIA DXCache Trimmer & FSR Report Window Fix**, `crates/victory-gpu/src/{safecopy.rs,drivercache.rs,host.rs,lib.rs}`): added leaf 128-byte unrolled AVX2 `victory_safe_copy_avx2` with VEH `failing_exit`, `drivercache` (`VICTORY_DRIVER_CACHE_TRIM`, default `"1"`, `THREAD_PRIORITY_IDLE`, `VirtualUnlock`, trimmed `528 MB` across 2 NVIDIA DXCache views on look 1), and fixed `fsr::report` frame denominator (`FSR 1.00 dispatched/frame`).
+  - `c79f6ef` (**Phase 2B — Pure D3D12 Compute MVFG 2x–6x via `VICTORY_MVFG`**, `crates/victory-gpu/src/{mvfg.hlsl,mvfg.rs,fsr.rs,capture.rs,host.rs,lib.rs}`): pure D3D12 compute `cs_5_1` 7-pass frame generator (`VICTORY_MVFG=2x..6x` / `off` default, `VICTORY_MVFG_OFF`, `VICTORY_MVFG_PACE`), zero vendor DLLs, deadlock-free background `victory-mvfg-pacer` thread, HUD-clean Series S two-plane `Composer` output (interpolating HUDless `texture` and redrawing crisp unwarped `overlay`), non-MVFG fade-frame pacer drain, and `settle_now` on resize.
+- **Verified workspace & policy gates after `c79f6ef` (`TEMP`/`TMP` off system drive)**:
+  - `cargo build --locked --profile diag -p victory --features diagnostics` (`exit 0`)
+  - `cargo check --locked -p victory --no-default-features` (`exit 0`)
+  - `cargo build --locked --release -p victory` (`exit 0`)
+  - `cargo clippy --workspace --locked --all-targets -- -D warnings` (`exit 0`, `0` warnings)
+  - `cargo clippy --workspace --locked --all-targets --all-features -- -D warnings` (`exit 0`, `0` warnings)
+  - `cargo test --workspace --locked` (`1060 passed, 45 ignored, 152 filtered out`)
+  - `cargo xtask policy` (`276 files ok`)
+- **Live GTX 1070 hardware acceptance (`--console series-s`, `VICTORY_D3D12_WARP=0`)**:
+  - **Phase 1 (`3074dd7`)**: `SARC0015` interior (`p50=82.15 ms / 12.17 FPS`, `MAX_FRAME=3531`, clean wood floor), `SARC0000` Debug Layer (`D3D12_ERR=0`), sunlit phone movement (`MAX_FRAME=2400`, crisp phone UI), `--release` baseline (`11.4–11.9 FPS / 84.3 ms`, `MAX_FRAME>=2415`, `VRAM_MAX=6868 MiB`).
+  - **Phase 2A (`b077576`, external `VICTORY_FSR_PATH` FSR `3.1.6`, `VICTORY_FSR_SHARP=0.35`)**: Debug Layer (`MAX_FRAME>=2152`, `0` failed, `0` skipped, `0` device removed, `0` draw/barrier errors), visual captures (`frame-1800/2100.png` clean, 2x2 stochastic grid eliminated, `diag` `12.6–13.4 FPS`, `MAX_FRAME=2518`, `VRAM_MAX=6805 MiB`), `--release` (`12.6–13.8 FPS`, `MAX_FRAME=2569`, `VRAM_MAX=6689 MiB`, `PWR_MED=95.11 W`, `0` errors).
+  - **Phase 2C-1 (`6eb3c03`, `--release`)**: `MAX_FRAME=2440`, `VRAM_MAX=6726 MiB`, `drivercache` look 1 trimmed `528 MB` across 2 NVIDIA DXCache views (`0` skipped), `0` errors.
+  - **Phase 2B (`c79f6ef`, external FSR `3.1.6` + `VICTORY_MVFG`)**:
+    - `diag` `2x` visual (`160 s`): `0` errors, `MAX_FRAME=2468`, `MVFG 2x: 22.7 displayed fps (11.4 real fps)`, `FSR 1.00 dispatched/frame`, `VRAM_MAX=6963 MiB`, `PWR_MED=93.24 W`; captures (`frame-1800-mvfg.png`, `frame-2100-mvfg.png`, `frame-2100.png`) verified crisp unwarped HUD over interpolated scene.
+    - `diag` `2x` Debug Layer (`155 s`, `VICTORY_D3D12_DEBUG=1`): `frame=2160`, `MVFG 2x: 20.3 displayed fps (10.1 real fps)`, `0` device removed, `0` draw/barrier/MVFG errors.
+    - `--release` `2x` (`155 s`): `0` errors, `MAX_FRAME>=2527`, `MVFG 2x: 19.7–20.3 displayed fps (9.9–10.2 real fps)`, `VRAM_MAX=7460 MiB`, `PWR_MED=94.28 W`.
+    - `--release` `3x` (`155 s`): `0` errors, `MAX_FRAME>=2374`, `MVFG 3x: 33.4–36.2 displayed fps (11.0–12.1 real fps), 2.00 generated/frame`, `VRAM_MAX=7175 MiB`, `PWR_MED=96.04 W`.
+- **Next optional steps after maintainer visual review**:
+  - Phase 2C-2 (`ambient.rs` `self`/`calm`/`specular` tuning if visual review flags remaining lighting quirks, plus VODKA CPU `preparing` speedups: `detile_gpu`, `byteviews` SRV cache, 64-way `watch`, deferred `thin` lists) and optional push (`git push --no-follow-tags origin gtx1070:main`) once explicitly authorized.
+
 ## Stages 0–5 GTX 1070 Native Performance, Visuals & Release Verification (`19ef898`, local on `gtx1070`) (2026-12-11)
 
 - **Git state**: `gtx1070` has `6` local commits atop `2a65780` (`9ff60e8`, `1e230f5`, `b741ac1`, `f69c4cc`, `19ef898`, and this handoff update); unpublished (`git push` held for maintainer authorization).
