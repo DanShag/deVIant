@@ -9197,6 +9197,7 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    mvfg: Option<MvfgPresenter>,
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
@@ -9254,9 +9255,20 @@ impl Meter {
         }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
-        let fps = frames / elapsed.as_secs_f64();
-        let ms = elapsed.as_secs_f64() * 1000.0 / frames;
+        let elapsed_secs = elapsed.as_secs_f64();
+        let fps = frames / elapsed_secs;
+        let ms = elapsed_secs * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        let mvfg_disp_fps = if crate::mvfg::enabled() {
+            crate::mvfg::DISPLAYED_FRAMES.swap(0, Ordering::Relaxed) as f64 / elapsed_secs
+        } else {
+            fps
+        };
+        let mvfg_gen = if crate::mvfg::enabled() {
+            crate::mvfg::GENERATED_FRAMES.swap(0, Ordering::Relaxed) as f64
+        } else {
+            0.0
+        };
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
@@ -9483,6 +9495,14 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            if crate::mvfg::enabled() {
+                tracing::info!(
+                    frame = crate::frame::current(),
+                    "MVFG {}x: {mvfg_disp_fps:.1} displayed fps ({fps:.1} real fps), {:.2} generated/frame",
+                    crate::mvfg::generated_count() + 1,
+                    mvfg_gen / frames
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -9516,7 +9536,14 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = if crate::mvfg::enabled() {
+            format!(
+                " | VIctory {mvfg_disp_fps:.0} fps (MVFG {}x, real {fps:.1}) {ms:.1} ms/frame {draws:.0} draws/frame",
+                crate::mvfg::generated_count() + 1
+            )
+        } else {
+            format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
+        };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -9607,6 +9634,11 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            if let Some(mvfg) = p.mvfg.as_mut() {
+                mvfg.epoch = mvfg.epoch.wrapping_add(1);
+                mvfg_pacer_clear(mvfg.epoch);
+                p.mvfg = None;
+            }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -9643,6 +9675,29 @@ impl Host {
                     drop(presenter);
                     return self.present_planes(texture, state_u32, None, frame);
                 }
+            }
+        }
+        if let Some(inputs) = crate::mvfg::take_inputs()
+            && let Some(black) = self.present_mvfg(
+                p,
+                texture,
+                state_u32,
+                planes,
+                (width, height),
+                desc.Format,
+                format,
+                frame,
+                inputs,
+            )
+        {
+            return Some(black);
+        }
+        if let Some(mvfg) = p.mvfg.as_mut() {
+            let leftover = mvfg_pacer_take_all();
+            mvfg.epoch = mvfg.epoch.wrapping_add(1);
+            mvfg_pacer_clear(mvfg.epoch);
+            for tex in leftover {
+                self.present_ready_texture(p, &tex);
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
@@ -9884,12 +9939,593 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                mvfg: None,
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_mvfg(
+        &self,
+        p: &mut Presenter,
+        texture: &ID3D12Resource,
+        state_u32: u32,
+        planes: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, DXGI_FORMAT, DXGI_FORMAT)>,
+        (width, height): (u32, u32),
+        base_tex_format: DXGI_FORMAT,
+        swap_format: DXGI_FORMAT,
+        frame: u64,
+        inputs: crate::mvfg::CapturedInputs,
+    ) -> Option<bool> {
+        let count = crate::mvfg::generated_count() as usize;
+        if count == 0 {
+            return None;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = frame;
+        let leftover = mvfg_pacer_take_all();
+        for tex in leftover {
+            self.present_ready_texture(p, &tex);
+        }
+        let fits = p.mvfg.as_ref().is_some_and(|m| {
+            m.swap_format == swap_format
+                && m.raw_outputs.len() == count
+                && m.ctx.matches([width, height], base_tex_format, inputs.render)
+        });
+        if !fits {
+            let next_epoch = p.mvfg.as_ref().map_or(1, |m| m.epoch.wrapping_add(1));
+            mvfg_pacer_clear(next_epoch);
+            if p.mvfg.is_some() {
+                settle_now(WHY_SYNC);
+                p.mvfg = None;
+            }
+            match MvfgPresenter::make(
+                self,
+                [width, height],
+                base_tex_format,
+                swap_format,
+                inputs.render,
+                count,
+                next_epoch,
+            ) {
+                Ok(m) => p.mvfg = Some(m),
+                Err(err) => {
+                    tracing::warn!(%err, "MVFG context creation failed; falling back to direct present");
+                    p.mvfg = None;
+                    return None;
+                }
+            }
+        }
+        let now = std::time::Instant::now();
+        let mvfg = p.mvfg.as_mut()?;
+        mvfg.epoch = mvfg.epoch.wrapping_add(1);
+        let epoch = mvfg.epoch;
+        if let Some(prev) = mvfg.last_real.replace(now) {
+            let dt = (now - prev).as_micros() as f64;
+            if dt.is_finite() && dt > 1_000.0 {
+                mvfg.ema_us = (0.2 * dt + 0.8 * mvfg.ema_us).clamp(8_000.0, 250_000.0);
+            }
+        }
+        let set = mvfg.set;
+        mvfg.set ^= 1;
+        while mvfg.flown[set] > FINISHED.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+        // SAFETY: `p.swap_chain`, `copy`, and resources are live through execution.
+        unsafe {
+            let index = p.swap_chain.GetCurrentBackBufferIndex();
+            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                return None;
+            };
+            #[cfg(feature = "diagnostics")]
+            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+            #[cfg(not(feature = "diagnostics"))]
+            let read_now = false;
+            let slot = if late_free_present() && !read_now {
+                let finished = FINISHED.load(Ordering::Acquire);
+                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                    let list = self.new_list().ok()?;
+                    list.close();
+                    p.ahead.push((list, 0));
+                    Some(p.ahead.len() - 1)
+                })
+            } else {
+                None
+            };
+            let copy = match slot {
+                Some(i) => &p.ahead[i].0,
+                None => &p.copy,
+            };
+            copy.reset();
+            copy.keep(texture);
+            copy.keep(&inputs.depth);
+            copy.keep(&inputs.vectors);
+            for tex in &mvfg.ready[set] {
+                copy.keep(tex);
+            }
+            let list = &copy.list;
+
+            if state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE {
+                list.ResourceBarrier(&[transition(
+                    texture,
+                    state,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+            if let Err(err) = mvfg.ctx.generate(
+                list,
+                &crate::mvfg::Frame {
+                    depth: &inputs.depth,
+                    vectors: &inputs.vectors,
+                    picture: texture,
+                    outputs: &mvfg.raw_outputs,
+                    size: [width, height],
+                    format: base_tex_format,
+                    render: inputs.render,
+                    vectors_scale: inputs.vectors_scale,
+                    planes: inputs.planes,
+                    depth_inverted: inputs.depth_inverted,
+                    reset: inputs.reset,
+                },
+            ) {
+                if state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE {
+                    list.ResourceBarrier(&[transition(
+                        texture,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        state,
+                    )]);
+                }
+                copy.close();
+                tracing::warn!(%err, "MVFG generate failed; falling back to direct present");
+                return None;
+            }
+
+            let out_fmt = crate::mvfg::write_format(base_tex_format);
+            let composed_ok = if let Some((over, over_state, base_fmt, over_fmt)) = planes
+                && let Some(composer) = p.composer.as_mut()
+            {
+                copy.keep(over);
+                let mut pre = Vec::with_capacity(count * 2 + 4);
+                pre.push(transition(
+                    texture,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                ));
+                if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    pre.push(transition(
+                        over,
+                        over_state,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    ));
+                }
+                for g in &mvfg.raw_outputs {
+                    pre.push(transition(
+                        g,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    ));
+                }
+                for r in &mvfg.ready[set] {
+                    pre.push(transition(
+                        r,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    ));
+                }
+                list.ResourceBarrier(&pre);
+
+                let slot_base = 32 + set * (crate::mvfg::MOST as usize + 1);
+                let mut record_err = false;
+                for k in 0..count {
+                    if let Err(err) = composer.record(
+                        self,
+                        slot_base + k,
+                        list,
+                        [(&mvfg.raw_outputs[k], out_fmt), (over, over_fmt)],
+                        &mvfg.ready[set][k],
+                        (width, height),
+                    ) {
+                        tracing::warn!(%err, "MVFG generated plane composite failed");
+                        record_err = true;
+                        break;
+                    }
+                }
+                if !record_err
+                    && let Err(err) = composer.record(
+                        self,
+                        slot_base + count,
+                        list,
+                        [(texture, base_fmt), (over, over_fmt)],
+                        &mvfg.ready[set][count],
+                        (width, height),
+                    )
+                {
+                    tracing::warn!(%err, "MVFG real plane composite failed");
+                    record_err = true;
+                }
+
+                let mut post = Vec::with_capacity(count * 2 + 4);
+                if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    post.push(transition(
+                        texture,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        state,
+                    ));
+                }
+                if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    post.push(transition(
+                        over,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        over_state,
+                    ));
+                }
+                for g in &mvfg.raw_outputs {
+                    post.push(transition(
+                        g,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ));
+                }
+                for r in &mvfg.ready[set] {
+                    post.push(transition(
+                        r,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ));
+                }
+                list.ResourceBarrier(&post);
+                !record_err
+            } else {
+                false
+            };
+
+            if !composed_ok {
+                let mut pre = Vec::with_capacity(count * 2 + 3);
+                pre.push(transition(
+                    texture,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ));
+                for g in &mvfg.raw_outputs {
+                    pre.push(transition(
+                        g,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ));
+                }
+                for r in &mvfg.ready[set] {
+                    pre.push(transition(
+                        r,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ));
+                }
+                list.ResourceBarrier(&pre);
+                for k in 0..count {
+                    list.CopyResource(&mvfg.ready[set][k], &mvfg.raw_outputs[k]);
+                }
+                list.CopyResource(&mvfg.ready[set][count], texture);
+                let mut post = Vec::with_capacity(count * 2 + 3);
+                if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    post.push(transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state));
+                }
+                for g in &mvfg.raw_outputs {
+                    post.push(transition(
+                        g,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ));
+                }
+                for r in &mvfg.ready[set] {
+                    post.push(transition(
+                        r,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ));
+                }
+                list.ResourceBarrier(&post);
+            }
+
+            #[cfg(feature = "diagnostics")]
+            let cap_real = crate::capture::wanted(frame)
+                .then(|| crate::capture::read_back(&self.device, list, &mvfg.ready[set][count]))
+                .flatten();
+            #[cfg(feature = "diagnostics")]
+            let cap_mvfg = crate::capture::wanted(frame)
+                .then(|| crate::capture::read_back(&self.device, list, &mvfg.ready[set][0]))
+                .flatten();
+
+            list.ResourceBarrier(&[transition(
+                &back,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            list.CopyResource(&back, &mvfg.ready[set][0]);
+            #[cfg(feature = "diagnostics")]
+            p.panel.draw(self, copy, &back, (width, height), swap_format);
+            list.ResourceBarrier(&[transition(
+                &back,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PRESENT,
+            )]);
+            copy.close();
+            let flown = match slot {
+                Some(i) => {
+                    let flown = self.execute_own(copy);
+                    p.ahead[i].1 = flown;
+                    flown
+                }
+                None => {
+                    self.execute(&[copy]);
+                    0
+                }
+            };
+            mvfg.flown[set] = flown;
+            #[cfg(feature = "diagnostics")]
+            if let Some((buffer, footprint)) = cap_real {
+                crate::capture::save_read_back(frame, &buffer, &footprint);
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some((buffer, footprint)) = cap_mvfg {
+                crate::capture::save_read_back_named(
+                    &format!("frame-{frame}-mvfg"),
+                    &buffer,
+                    &footprint,
+                );
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::replay::record::present(texture, state);
+            let mut showing = crate::timeline::span("the host's Present (MVFG)");
+            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            crate::mvfg::DISPLAYED_FRAMES.fetch_add(1, Ordering::Relaxed);
+            crate::mvfg::GENERATED_FRAMES.fetch_add(count as u64, Ordering::Relaxed);
+            let step_us = (mvfg.ema_us / (count + 1) as f64) as u64;
+            let remaining: Vec<_> = (1..=count).map(|k| mvfg.ready[set][k].clone()).collect();
+            if crate::mvfg::pace_enabled() {
+                let mut scheduled = Vec::with_capacity(remaining.len());
+                for (i, tex) in remaining.into_iter().enumerate() {
+                    let due = now + std::time::Duration::from_micros(step_us * (i as u64 + 1));
+                    scheduled.push((due, tex));
+                }
+                mvfg_pacer_push(epoch, scheduled);
+            } else {
+                for tex in remaining {
+                    self.present_ready_texture(p, &tex);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::capture::pix_after_present(frame);
+            showing.next("the frame meter");
+            #[cfg(feature = "diagnostics")]
+            p.panel.frame(p.meter.line_due());
+            p.meter.frame(p.hwnd);
+            showing.end();
+            Some(false)
+        }
+    }
+
+    fn present_ready_texture(&self, p: &mut Presenter, src: &ID3D12Resource) {
+        let Some(mvfg) = p.mvfg.as_mut() else {
+            return;
+        };
+        let finished = FINISHED.load(Ordering::Acquire);
+        let list_idx = match mvfg.pace_lists.iter().position(|(_, f)| *f <= finished) {
+            Some(i) => i,
+            None => {
+                let Ok(l) = self.new_list() else {
+                    return;
+                };
+                l.close();
+                mvfg.pace_lists.push((l, 0));
+                mvfg.pace_lists.len() - 1
+            }
+        };
+        // SAFETY: `p.swap_chain` and `src` (in `COPY_SOURCE`) are live; `list` is finished and reused.
+        unsafe {
+            let index = p.swap_chain.GetCurrentBackBufferIndex();
+            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                return;
+            };
+            let list = &mvfg.pace_lists[list_idx].0;
+            list.reset();
+            list.keep(src);
+            list.list.ResourceBarrier(&[transition(
+                &back,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            list.list.CopyResource(&back, src);
+            list.list.ResourceBarrier(&[transition(
+                &back,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PRESENT,
+            )]);
+            list.close();
+            let flown = self.execute_own(list);
+            mvfg.pace_lists[list_idx].1 = flown;
+            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            crate::mvfg::DISPLAYED_FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+struct MvfgPresenter {
+    ctx: crate::mvfg::Context,
+    swap_format: DXGI_FORMAT,
+    raw_outputs: Vec<ID3D12Resource>,
+    ready: [Vec<ID3D12Resource>; 2],
+    set: usize,
+    flown: [u64; 2],
+    pace_lists: Vec<(HostList, u64)>,
+    ema_us: f64,
+    last_real: Option<std::time::Instant>,
+    epoch: u64,
+}
+
+impl MvfgPresenter {
+    fn make(
+        host: &Host,
+        size: [u32; 2],
+        base_format: DXGI_FORMAT,
+        swap_format: DXGI_FORMAT,
+        render: [u32; 2],
+        count: usize,
+        epoch: u64,
+    ) -> Result<Self, String> {
+        let ctx = crate::mvfg::Context::make(size, base_format, render)?;
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let make_tex = |fmt: DXGI_FORMAT,
+                        flags: D3D12_RESOURCE_FLAGS,
+                        state: D3D12_RESOURCE_STATES|
+         -> Result<ID3D12Resource, String> {
+            let desc = crate::mvfg::texture_desc(size, fmt, flags);
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: valid heap and 2D texture desc.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    state,
+                    None,
+                    &mut made,
+                )
+            }
+            .map_err(|e| format!("mvfg presenter texture ({e})"))?;
+            made.ok_or_else(|| "mvfg presenter texture null".to_owned())
+        };
+        let out_fmt = crate::mvfg::write_format(base_format);
+        let mut raw_outputs = Vec::with_capacity(count);
+        for _ in 0..count {
+            raw_outputs.push(make_tex(
+                out_fmt,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )?);
+        }
+        let make_ready = || -> Result<Vec<ID3D12Resource>, String> {
+            let mut v = Vec::with_capacity(count + 1);
+            for _ in 0..=count {
+                v.push(make_tex(
+                    swap_format,
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )?);
+            }
+            Ok(v)
+        };
+        let ready = [make_ready()?, make_ready()?];
+        Ok(Self {
+            ctx,
+            swap_format,
+            raw_outputs,
+            ready,
+            set: 0,
+            flown: [0, 0],
+            pace_lists: Vec::new(),
+            ema_us: 66_000.0,
+            last_real: None,
+            epoch,
+        })
+    }
+}
+
+#[derive(Default)]
+struct MvfgPacerState {
+    epoch: u64,
+    items: std::collections::VecDeque<(std::time::Instant, u64, ID3D12Resource)>,
+    started: bool,
+}
+
+// SAFETY: `ID3D12Resource` COM references are free-threaded in D3D12.
+unsafe impl Send for MvfgPacerState {}
+
+static MVFG_PACER: Mutex<MvfgPacerState> = Mutex::new(MvfgPacerState {
+    epoch: 0,
+    items: std::collections::VecDeque::new(),
+    started: false,
+});
+static MVFG_PACER_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+fn mvfg_pacer_clear(epoch: u64) {
+    let mut g = MVFG_PACER.lock().unwrap_or_else(|e| e.into_inner());
+    g.epoch = epoch;
+    g.items.clear();
+    MVFG_PACER_CV.notify_all();
+}
+
+fn mvfg_pacer_take_all() -> Vec<ID3D12Resource> {
+    let mut g = MVFG_PACER.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = g.epoch;
+    g.items
+        .drain(..)
+        .filter_map(|(_, e, tex)| (e == epoch).then_some(tex))
+        .collect()
+}
+
+fn mvfg_pacer_push(epoch: u64, scheduled: Vec<(std::time::Instant, ID3D12Resource)>) {
+    let mut g = MVFG_PACER.lock().unwrap_or_else(|e| e.into_inner());
+    g.epoch = epoch;
+    for (due, tex) in scheduled {
+        g.items.push_back((due, epoch, tex));
+    }
+    if !g.started {
+        g.started = true;
+        if let Err(err) = std::thread::Builder::new()
+            .name("victory-mvfg-pacer".into())
+            .spawn(mvfg_pacer_worker)
+        {
+            tracing::warn!(%err, "failed to spawn MVFG pacer thread");
+        }
+    }
+    MVFG_PACER_CV.notify_all();
+}
+
+fn mvfg_pacer_worker() {
+    loop {
+        let item = {
+            let mut g = MVFG_PACER.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let Some(&(due, epoch, _)) = g.items.front() else {
+                    g = MVFG_PACER_CV.wait(g).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                if epoch != g.epoch {
+                    let _ = g.items.pop_front();
+                    continue;
+                }
+                let now = std::time::Instant::now();
+                if due > now {
+                    let (guard, _) = MVFG_PACER_CV
+                        .wait_timeout(g, due - now)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = guard;
+                    continue;
+                }
+                break g.items.pop_front();
+            }
+        };
+        let Some((_, epoch, tex)) = item else {
+            continue;
+        };
+        let Some(host) = host() else {
+            continue;
+        };
+        let mut presenter = host.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = presenter.as_mut()
+            && p.mvfg.as_ref().is_some_and(|m| m.epoch == epoch)
+        {
+            host.present_ready_texture(p, &tex);
         }
     }
 }

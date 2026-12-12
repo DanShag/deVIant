@@ -144,6 +144,7 @@ impl Drop for Runtime {
 }
 
 struct Context {
+    flags: u32,
     runtime: Option<Arc<Runtime>>,
 }
 
@@ -208,7 +209,10 @@ fn create_inner(desc: *const u8) -> (Context, u32) {
             "FSR: the title's upscaler context was not made: {why}; its dispatches record nothing"
         );
         (
-            Context { runtime: None },
+            Context {
+                flags: title.flags,
+                runtime: None,
+            },
             if result == ffx::OK { ffx::ERROR } else { result },
         )
     };
@@ -273,6 +277,7 @@ fn create_inner(desc: *const u8) -> (Context, u32) {
     );
     (
         Context {
+            flags: title.flags,
             runtime: Some(Arc::new(Runtime {
                 context: Mutex::new(context),
             })),
@@ -557,6 +562,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             unsafe { (api.dispatch)(&mut *guard, &d.header) }
         };
         list.mark_uav_dirty();
+        if result == ffx::OK
+            && let (Some(depth), Some(vectors)) = (host[1], host[2])
+        {
+            const DEPTH_INVERTED: u32 = 1 << 3;
+            crate::mvfg::capture_inputs(
+                list,
+                depth,
+                vectors,
+                title.render,
+                title.vectors_scale,
+                title.planes,
+                ctx.flags & DEPTH_INVERTED != 0,
+                title.reset != 0,
+            );
+        }
         state.after_foreign(list);
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
