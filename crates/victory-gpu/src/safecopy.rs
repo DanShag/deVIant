@@ -27,7 +27,11 @@ std::arch::global_asm!(
     "mov rdi, rcx",
     "mov rsi, rdx",
     "mov rcx, r8",
+    "shr rcx, 3",
     "victory_safe_copy_at:",
+    "rep movsq",
+    "mov rcx, r8",
+    "and rcx, 7",
     "rep movsb",
     "victory_safe_copy_after:",
     "mov eax, 1",
@@ -35,6 +39,66 @@ std::arch::global_asm!(
     "mov rdi, r11",
     "ret",
     "victory_safe_copy_failed:",
+    "xor eax, eax",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    ".p2align 4",
+    ".globl victory_safe_copy_avx2",
+    ".globl victory_safe_copy_avx2_at",
+    ".globl victory_safe_copy_avx2_after",
+    ".globl victory_safe_copy_avx2_failed",
+    // Leaf 128-byte unrolled AVX2 copy (adapted from skuza/vodka, GPL-3.0-or-later).
+    "victory_safe_copy_avx2:",
+    "mov r10, rsi",
+    "mov r11, rdi",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "shr rcx, 7",
+    "jz 3f",
+    "victory_safe_copy_avx2_at:",
+    "4:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "vmovdqu ymmword ptr [rdi + 32], ymm1",
+    "vmovdqu ymmword ptr [rdi + 64], ymm2",
+    "vmovdqu ymmword ptr [rdi + 96], ymm3",
+    "add rsi, 128",
+    "add rdi, 128",
+    "dec rcx",
+    "jnz 4b",
+    "3:",
+    "mov rcx, r8",
+    "and rcx, 127",
+    "shr rcx, 5",
+    "jz 5f",
+    "1:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "add rsi, 32",
+    "add rdi, 32",
+    "dec rcx",
+    "jnz 1b",
+    "5:",
+    "vzeroupper",
+    "mov rcx, r8",
+    "and rcx, 31",
+    "shr rcx, 3",
+    "rep movsq",
+    "mov rcx, r8",
+    "and rcx, 7",
+    "rep movsb",
+    "victory_safe_copy_avx2_after:",
+    "mov eax, 1",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    "victory_safe_copy_avx2_failed:",
+    "vzeroupper",
     "xor eax, eax",
     "mov rsi, r10",
     "mov rdi, r11",
@@ -141,6 +205,10 @@ unsafe extern "system" {
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
+    fn victory_safe_copy_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy_avx2_at();
+    fn victory_safe_copy_avx2_after();
+    fn victory_safe_copy_avx2_failed();
     fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
     fn victory_safe_put_at();
     fn victory_safe_put_after();
@@ -338,9 +406,26 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    static HAS_AVX2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let avx2 = match HAS_AVX2.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            let has = std::arch::is_x86_feature_detected!("avx2");
+            #[cfg(not(target_arch = "x86_64"))]
+            let has = false;
+            HAS_AVX2.store(if has { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            has
+        }
+    };
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_copy(dst, src, len) != 0 }
+    if avx2 && len >= 64 {
+        unsafe { victory_safe_copy_avx2(dst, src, len) != 0 }
+    } else {
+        unsafe { victory_safe_copy(dst, src, len) != 0 }
+    }
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
@@ -349,6 +434,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_copy_avx2_at as *const () as usize, victory_safe_copy_avx2_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_copy_avx2_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_put_at as *const () as usize, victory_safe_put_after as *const () as usize);
     if (from..to).contains(&at) {
@@ -717,5 +806,29 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn avx2_and_scalar_boundary_sizes_copy_accurately() {
+        assert!(on());
+        let src: Vec<u8> = (0..4200usize).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        let mut dst = vec![0u8; 4200];
+        for len in [0, 1, 7, 8, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 4096, 4111] {
+            for off in [0usize, 1, 3] {
+                dst.fill(0xAA);
+                // SAFETY: `off + len <= 4200` for both `src` and `dst`.
+                let ok = unsafe { copy(dst.as_mut_ptr().add(off), src.as_ptr().add(off), len) };
+                assert!(ok, "len={len} off={off}");
+                assert_eq!(&dst[off..off + len], &src[off..off + len], "len={len} off={off}");
+            }
+        }
+        assert_eq!(
+            failing_exit(victory_safe_copy_at as *const () as usize),
+            Some(victory_safe_copy_failed as *const () as usize)
+        );
+        assert_eq!(
+            failing_exit(victory_safe_copy_avx2_at as *const () as usize),
+            Some(victory_safe_copy_avx2_failed as *const () as usize)
+        );
     }
 }

@@ -469,6 +469,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    crate::drivercache::start();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -9492,9 +9493,10 @@ impl Meter {
                     put[2] / 1e6,
                     put[3]
                 );
-                traffic::line(self.copy_stats_frames as f64);
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
-                if let Some(line) = crate::fsr::report(frames) {
+                let window_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
+                traffic::line(window_frames);
+                crate::copystat::log(window_frames);
+                if let Some(line) = crate::fsr::report(window_frames) {
                     tracing::info!("{line}");
                 }
                 for (why, n) in drops.iter().take(40) {

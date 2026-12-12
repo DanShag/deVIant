@@ -35,6 +35,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
+mod drivercache;
+#[cfg(windows)]
 mod ffx;
 #[cfg(windows)]
 pub mod fsr;
