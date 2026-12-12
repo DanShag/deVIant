@@ -34,6 +34,10 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod ffx;
+#[cfg(windows)]
+pub mod fsr;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

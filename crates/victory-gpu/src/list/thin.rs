@@ -223,6 +223,14 @@ impl Recording {
         }
     }
 
+    /// Waits until every chunk handed over so far has been translated onto `back`.
+    pub(crate) fn wait_idle(&self) {
+        let mut inner = held(&self.inner);
+        while !inner.chunks.is_empty() || inner.scheduled {
+            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     /// The list of ours it went to (null: it was never begun).
     pub(crate) fn back(&self) -> This {
         held(&self.inner).back as This
@@ -235,6 +243,7 @@ impl Recording {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
+                    self.moved.notify_all();
                     return;
                 };
                 if inner.back == 0 {
@@ -341,6 +350,29 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             front.recording.clone()
         })
         .collect()
+}
+
+/// Resolves a title command list passed to an external API call: if `this` is a
+/// thin front list, flushes pending chunks, waits for translation so far onto
+/// its host back list, and returns that back list. Non-thin lists return `this`.
+pub(crate) fn for_external(this: This) -> This {
+    if this.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: the title passes one of our `List` objects.
+    if unsafe { (*this.cast::<List>()).host.is_some() } {
+        return this;
+    }
+    let front = front(this);
+    if front.recording.is_none() {
+        return std::ptr::null();
+    }
+    front.hand_over();
+    let Some(recording) = front.recording.clone() else {
+        return std::ptr::null();
+    };
+    recording.wait_idle();
+    recording.back()
 }
 
 /// For the frame-rate line.

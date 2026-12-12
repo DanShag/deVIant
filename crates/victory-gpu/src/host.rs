@@ -2550,6 +2550,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Arbitrary Rust values (e.g. external upscaler runtime handles) kept alive
+    /// until the list is reset after GPU execution.
+    held: Vec<Box<dyn std::any::Any + Send>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -7736,6 +7739,11 @@ impl HostList {
         }
     }
 
+    /// Keeps `object` alive until the list is reset after GPU execution.
+    pub(crate) fn hold(&self, object: Box<dyn std::any::Any + Send>) {
+        self.deferred().held.push(object);
+    }
+
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
@@ -9486,6 +9494,9 @@ impl Meter {
                 );
                 traffic::line(self.copy_stats_frames as f64);
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                if let Some(line) = crate::fsr::report(frames) {
+                    tracing::info!("{line}");
+                }
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(
                         "dropped {:.1}/frame without a host pipeline: {why}",

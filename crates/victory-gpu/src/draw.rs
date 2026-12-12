@@ -1631,6 +1631,19 @@ impl State {
         }
     }
 
+    /// Something external (e.g. AMD FidelityFX runtime) recorded directly into
+    /// `list` and may have overwritten descriptor heaps, root signatures, PSO,
+    /// or render targets: reset cached host bindings and replay title state.
+    pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        self.window = None;
+        self.batch = None;
+        self.replay(list);
+        if self.host_targets.is_none() {
+            // SAFETY: an open host command list; clear any target a foreign runtime may have bound.
+            unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+        }
+    }
+
     /// The user-data value of a root argument, as translated shaders read
     /// it: a table's byte offset in its heap, a constant's value.
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {

@@ -83,6 +83,15 @@ pub fn run(
     } else {
         HostPolicy::default()
     });
+    let fsr_loader = victory_hle::fsr::loader_path();
+    let fsr_active = fsr_loader.is_some();
+    if let Some(path) = &fsr_loader {
+        println!("fsr            enabled ({})", path.display());
+    }
+    let ffx_resolver = FfxResolver {
+        inner: &resolver,
+        active: fsr_active,
+    };
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     // A missing manifest leaves id 0 and no storage quota.
@@ -143,7 +152,7 @@ pub fn run(
         Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
     };
     let with_dlls = WithTitleDlls {
-        inner: &resolver,
+        inner: &ffx_resolver,
         dlls: &dlls,
     };
     let show = |name: &str, report: BindReport| {
@@ -184,6 +193,7 @@ pub fn run(
     diagnostics(&image, &cfg);
     let late = LateDlls {
         host: resolver.host.clone(),
+        fsr_active,
         title_dir: title_dir.to_owned(),
         cache_dir: images,
         policy,
@@ -286,6 +296,39 @@ fn poke(base: usize, size: usize) {
     });
 }
 
+/// Intercepts the console FidelityFX loader exports when `VICTORY_FSR_PATH` is
+/// configured so the title calls the host AMD FidelityFX DX12 runtime.
+#[cfg(windows)]
+struct FfxResolver<'a, R> {
+    inner: &'a R,
+    active: bool,
+}
+
+#[cfg(windows)]
+impl<R: victory_loader::ImportResolver> victory_loader::ImportResolver for FfxResolver<'_, R> {
+    fn resolve(&self, dll: &str, symbol: &victory_pe::ImportSymbol) -> victory_loader::Resolution {
+        let base = dll.strip_suffix(".dll").or_else(|| dll.strip_suffix(".DLL")).unwrap_or(dll);
+        if self.active && base.eq_ignore_ascii_case("amd_fidelityfx_loader_xbox") {
+            let address = match symbol.to_string().as_str() {
+                "ffxCreateContext" => Some(victory_hle::fsr::create_context as *const () as usize),
+                "ffxDestroyContext" => {
+                    Some(victory_hle::fsr::destroy_context as *const () as usize)
+                }
+                "ffxDispatch" => Some(victory_hle::fsr::dispatch as *const () as usize),
+                "ffxQuery" => Some(victory_hle::fsr::query as *const () as usize),
+                _ => None,
+            };
+            if let Some(address) = address {
+                return victory_loader::Resolution::Found {
+                    address,
+                    provenance: victory_loader::Provenance::Hle,
+                };
+            }
+        }
+        self.inner.resolve(dll, symbol)
+    }
+}
+
 /// DLLs the host or our runtime provide are never taken from the title.
 #[cfg(windows)]
 fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
@@ -316,6 +359,7 @@ fn absent_title_dlls(
 #[cfg(windows)]
 struct LateDlls {
     host: victory_hle::HostPolicy,
+    fsr_active: bool,
     title_dir: std::path::PathBuf,
     cache_dir: std::path::PathBuf,
     policy: victory_loader::UnimplementedPolicy,
@@ -352,8 +396,12 @@ impl LateDlls {
                     &wanted,
                 )?;
                 let hle = victory_hle::HleResolver::new(self.host.clone());
-                let old = victory_loader::WithTitleDlls {
+                let ffx = FfxResolver {
                     inner: &hle,
+                    active: self.fsr_active,
+                };
+                let old = victory_loader::WithTitleDlls {
+                    inner: &ffx,
                     dlls: &mapped,
                 };
                 let resolver = victory_loader::WithTitleDlls {
@@ -502,6 +550,50 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+
+    #[test]
+    fn ffx_resolver_intercepts_only_when_active() {
+        use victory_hle::{HostPolicy, HleResolver};
+        use victory_loader::{ImportResolver, Provenance, Resolution};
+        use victory_pe::ImportSymbol;
+
+        let inner = HleResolver::new(HostPolicy::none());
+        let active = super::FfxResolver {
+            inner: &inner,
+            active: true,
+        };
+        let inactive = super::FfxResolver {
+            inner: &inner,
+            active: false,
+        };
+        for sym in ["ffxCreateContext", "ffxDestroyContext", "ffxDispatch", "ffxQuery"] {
+            let symbol = ImportSymbol::Name {
+                hint: 0,
+                name: sym.to_owned(),
+            };
+            assert!(matches!(
+                active.resolve("amd_fidelityfx_loader_xbox.dll", &symbol),
+                Resolution::Found {
+                    provenance: Provenance::Hle,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                inactive.resolve("amd_fidelityfx_loader_xbox.dll", &symbol),
+                Resolution::Missing
+            ));
+        }
+        assert!(matches!(
+            active.resolve(
+                "amd_fidelityfx_loader_xbox.dll",
+                &ImportSymbol::Name {
+                    hint: 0,
+                    name: "ffxConfigure".to_owned(),
+                },
+            ),
+            Resolution::Missing
+        ));
     }
 }
 
