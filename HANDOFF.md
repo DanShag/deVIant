@@ -1,8 +1,25 @@
 # deVIant GTX 1070 Handoff
 
-## Outdoor Lighting Fix, Official AMD FSR 3.1, AVX2 SafeCopy/DXCache & Pure D3D12 MVFG (`c79f6ef`, local on `gtx1070`) (2026-12-12)
+## Project Freeze & Final Publication to `origin/main` (2026-12-16)
 
-- **Git state**: `gtx1070` has `11` local commits atop `origin/main` (`2a65780`: `9ff60e8`, `1e230f5`, `b741ac1`, `f69c4cc`, `19ef898`, `832b15f`, `3074dd7`, `b077576`, `6eb3c03`, `c79f6ef`, and this handoff update); unpublished (`git push` held for maintainer authorization).
+- **Maintainer decision**: `deVIant` development is **frozen as of 2026-12-16** following publication of the verified AMD FidelityFX FSR 3.1 + Pure D3D12 Compute MVFG milestone (`c79f6ef` + this handoff commit) from `gtx1070` to `origin/main`.
+- **Published feature-flag inventory added since `2a65780`**:
+  - `VICTORY_ALIAS_CAST` (`1` default, `0` off): `CreateCommittedResource3` relaxed format casting eliminating `R32_UINT -> R9G9B9E5` alias copies (`9ff60e8`).
+  - `VICTORY_WAVE64_PAIRS` (auto `stuck` fallback default, `1` eager, `0` off): Wave64 2-lane-per-thread lowering (`b741ac1`).
+  - `VICTORY_SKIP_SHADOW_MESH` (`off` default, `far` keeps nearest 2 CSM cascades): opt-in far shadow mesh skip (`19ef898`).
+  - `VICTORY_RAYMISS_SKIP` (`0` default — sky GI ON, `1` skips opaque/alpha `CS_RayMiss`): outdoor sky GI toggle (`3074dd7`).
+  - `VICTORY_SKIP_SCREEN_PROBE_RAYS` (`0` default, `1` skips `cb6adcc6da2613ff`/`14264103296aa43a`): opt-in unbuilt-RT screen-probe pass skip (`3074dd7`).
+  - `VICTORY_ASYNC_MESH_WAIT_MS` (`20` ms default at `frame >= 1500`): caps main-thread async mesh PSO wait (`3074dd7`).
+  - `VICTORY_FSR_PATH` (unset by default — stock path) & `VICTORY_FSR_SHARP` (`0..1`): external user-supplied `amd_fidelityfx_loader_dx12.dll` (tested with `FSR 3.1.6`, zero AMD binaries in repo, `b077576`).
+  - `VICTORY_DRIVER_CACHE_TRIM` (`1` default, `0` off): trims cold NVIDIA DXCache views from the process working set (`6eb3c03`).
+  - `VICTORY_MVFG` (`off` default, `2x..6x`), `VICTORY_MVFG_OFF` (`1` force-disable), `VICTORY_MVFG_PACE` (ms override): pure D3D12 compute `cs_5_1` frame generation with Series S two-plane HUD composition (`c79f6ef`).
+- **Parked / unimplemented notes for future forks (Phase 2C-2)**:
+  - With external AMD FSR `3.1.6` active on GTX 1070, GPU wait drops to `0.0–4.5 ms` while CPU `preparing` (`36–49 ms`) and `copying back` (`11–16 ms`) become the main real-FPS limiter. Studied candidate wins from `skuza/vodka` / `cicicitroen/pascal-gtx10` (`detile_gpu`, `byteviews` SRV cache, 64-way `watch`, deferred `thin` list recording) remain unported.
+  - Optional fine-tuning of `crates/victory-gpu/src/ambient.rs` (`self`, `calm`, `specular` outdoor lighting balance), remaining `wave64`/BVH coverage, and RDNA 1 / 6 GiB GPU validation remain open for downstream forks.
+
+## Outdoor Lighting Fix, Official AMD FSR 3.1, AVX2 SafeCopy/DXCache & Pure D3D12 MVFG (`c79f6ef`) (2026-12-12)
+
+- **Git state**: `11` commits atop `2a65780` (`9ff60e8`, `1e230f5`, `b741ac1`, `f69c4cc`, `19ef898`, `832b15f`, `3074dd7`, `b077576`, `6eb3c03`, `c79f6ef`, `091db0e`), published to `origin/main` with maintainer authorization (`2026-12-16`).
 - **Implemented & verified local commits since `832b15f`**:
   - `3074dd7` (**Phase 1 — Outdoor Sky GI, Scoped Phone Boost, Async Mesh Wait Cap & HeapPass**, `crates/victory-gpu/src/{ambient.rs,draw.rs,pipeline/make.rs,resource.rs,lib.rs}`, `crates/victory-shader/src/emit/{lower.rs,mod.rs}`, `crates/victory-gpu/src/shader_cache.rs`): restored `CS_RayMiss` default ON (`VICTORY_RAYMISS_SKIP=1` opt-in), gated blue/green/cyan `chroma_scrub` on `indoor > 0.05`, added `MISS_DAMP` indoor clamp (`Role::Miss`, `MISS_LIGHT=(1,104)`), moved `cb6adcc6da2613ff`/`14264103296aa43a` to opt-in `VICTORY_SKIP_SCREEN_PROBE_RAYS=1`, scoped daytime phone emissive boost (`909d7b7af414d9e0`) strictly to `(5cbcffe7dfa18da4, 909d7b7af414d9e0)` across normal, no-GS, triangle, and HW mesh paths so car taillights are unaffected, added `VICTORY_ASYNC_MESH_WAIT_MS=20` (`frame >= 1500`), and added `HeapPass` + `HostHeap::buffer_pass_lock`.
   - `b077576` (**Phase 2A — Official AMD FidelityFX FSR 3.1 Upscaler via `VICTORY_FSR_PATH`**, `crates/victory-gpu/src/{ffx.rs,fsr.rs,host.rs,draw.rs,list.rs,list/thin.rs,lib.rs}`, `crates/victory-hle/src/lib.rs`, `apps/victory/src/run.rs`): intercepts `amd_fidelityfx_loader_xbox.dll` (`ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`) only when `VICTORY_FSR_PATH` contains `amd_fidelityfx_loader_dx12.dll` (zero AMD DLLs in repo; `VICTORY_FSR_SHARP=<0..1>`, leaving `VICTORY_FSR_PATH` unset preserves stock path). Eliminated the Series S software FSR4 NewBE 2x2 stochastic sun/water grid; `--release` `SARC0000` reached `12.6–13.8 FPS (72.4–79.6 ms/frame)`, `VRAM_MAX=6689 MiB` (`-179 MiB` vs Phase 1), `0` errors.
