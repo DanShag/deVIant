@@ -1,4 +1,4 @@
-# DeVIant
+# deVIant Legacy
 
 **A different path to modern rendering on older hardware.**
 
@@ -6,14 +6,14 @@
 
 An experimental fork of [VIctory](https://github.com/Marvisak/VIctory), focused on mesh shader emulation, rendering accuracy, and performance on GPUs without native mesh shader support.
 
-![Status](https://img.shields.io/badge/status-frozen%20%2F%20archived-lightgrey) ![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue) ![API](https://img.shields.io/badge/graphics-Direct3D%2012-blue) ![Language](https://img.shields.io/badge/language-Rust-orange) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
+![Status](https://img.shields.io/badge/status-legacy%20%2F%20superseded-yellow) ![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue) ![API](https://img.shields.io/badge/graphics-Direct3D%2012-blue) ![Language](https://img.shields.io/badge/language-Rust-orange) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
 
 > [!IMPORTANT]
-> **Project status: Frozen (December 2026).** Development of DeVIant is now paused indefinitely and this repository will no longer receive code updates, bug fixes, or active issue/PR maintenance.
+> **Project status: Legacy — superseded by [deVIant-2](https://github.com/DanShag/deVIant-2).** The new generation of the project (**deVIant-2**, built on VODKA 0.9.2 with much better visuals, higher FPS, and active Pascal support) is now out at **[github.com/DanShag/deVIant-2](https://github.com/DanShag/deVIant-2)**. This original repository is in **Legacy** status and will no longer receive code updates, bug fixes, or active issue/PR maintenance.
 
-## Project status: Frozen
+## Project status: Legacy
 
-DeVIant is preserved here as a final verified snapshot (`c79f6ef` / `38fea0f`, GPL-3.0-or-later) for reference, study, and downstream forks.
+**deVIant Legacy** is preserved here as the final verified `VIctory`-based snapshot (`c79f6ef` / `38fea0f`, GPL-3.0-or-later) for reference and study. **For active development, releases, and current Pascal builds, head to [deVIant-2](https://github.com/DanShag/deVIant-2).**
 
 **Thank you** to everyone who supported the project along the way — to every tester who ran experimental builds on Pascal and AMD cards, everyone who opened detailed bug reports, diagnostics, and frame-time comparisons, and to the authors of upstream `VIctory` and sibling community forks (`Marvisak`, `fxceless`, `skuza/vodka`, `cicicitroen/pascal-gtx10`, `gamingwithhomie/larp`, `Darner-nomesh-patch`, `ps5-mvfg`, `trustno1-coder`, `Belobug`, `DexNom`, `avatarmanz`, and everyone else in the scene) whose open work made non-mesh GPU bring-up possible.
 
@@ -65,9 +65,9 @@ Measurement notes:
 - **GPU frame-time shift (`VICTORY_GPU_TIMING=1900`, `9a19bf9 -> f1c6092`)**: Single-pass corner mesh lowering (`682/683`, `99.85%` coverage) plus Zero-GS hardware-interpolated barycentrics (`0/691` corner GS, `0/461` VS GS) cut timed GPU mesh cost from `140.0 ms` down to `21.6 ms` (`-84.6%`) and total timed GPU command cost from `198.3 ms` to `84.7 ms` (`-57.3%`). Non-mesh compute (`dispatch 30.1 ms` + `indirect 26.4 ms`) and `alias copy` (`2.75 ms`) now dominate the remaining frame time.
 - **Async submission trade-off**: While `VICTORY_ASYNC_SUBMIT=1` improved Dec 2 indoor prologue tail pacing (median draw counts differed: `5,042` vs `4,449`), testing on `43b7e9c` regressed the exterior street scene to `123.10–130.30 ms` with higher wait time and VRAM usage. Async submission therefore remains opt-in (`0` by default).
 
-### Final performance summary (at freeze)
+### Final performance summary (Legacy snapshot)
 
-At freeze (`c79f6ef`), native-scale exterior `SARC0000` on GTX 1070 (`--release`) reaches **11.4–11.9 FPS** on stock FSR4 NewBE, **12.6–13.8 FPS** (`72.4–79.6 ms`, `6689 MiB` peak VRAM) with external official AMD FSR `3.1.6` (eliminating the software FSR4 NewBE 2×2 sun/water stipple grid), and **19.7–22.7 displayed FPS (`2x`) / 33.4–36.2 displayed FPS (`3x`)** with pure D3D12 compute `VICTORY_MVFG` while keeping Series S HUD text sharp via two-plane composition. Remaining CPU `preparing` bottlenecks (`36–49 ms` under FSR 3.1 while GPU wait drops to `0.0–4.5 ms`) remain documented in `HANDOFF.md` for future forks.
+In this final legacy snapshot (`c79f6ef`), native-scale exterior `SARC0000` on GTX 1070 (`--release`) reaches **11.4–11.9 FPS** on stock FSR4 NewBE, **12.6–13.8 FPS** (`72.4–79.6 ms`, `6689 MiB` peak VRAM) with external official AMD FSR `3.1.6` (eliminating the software FSR4 NewBE 2×2 sun/water stipple grid), and **19.7–22.7 displayed FPS (`2x`) / 33.4–36.2 displayed FPS (`3x`)** with pure D3D12 compute `VICTORY_MVFG` while keeping Series S HUD text sharp via two-plane composition. Remaining CPU `preparing` bottlenecks (`36–49 ms` under FSR 3.1 while GPU wait drops to `0.0–4.5 ms`) remain documented in `HANDOFF.md` for reference; active development continues in [deVIant-2](https://github.com/DanShag/deVIant-2).
 
 ## Hardware compatibility
 
@@ -276,7 +276,7 @@ Start with defaults (`0` overrides) and toggle one variable at a time when bisec
 
 Do not enable Debug Layer, captures or `VICTORY_GPU_TIMING=1` for FPS benchmarks.
 
-## Final status (frozen)
+## Final status (Legacy)
 
 - [x] Establish an experimental hardware-rendered path on GTX 1070.
 - [x] Add portable triangle-strip handling and validate it on Pascal.
@@ -288,9 +288,9 @@ Do not enable Debug Layer, captures or `VICTORY_GPU_TIMING=1` for FPS benchmarks
 - [x] Integrate official AMD FidelityFX FSR 3.1 Super Resolution via `VICTORY_FSR_PATH` (optional external DLLs) and pure D3D12 compute MVFG (`VICTORY_MVFG=2x..6x`) with HUD-clean Series S two-plane composition.
 - [~] Frozen before porting VODKA CPU `preparing` speedups (`detile_gpu`, SRV `byteviews`, 64-way `watch`, deferred `thin` lists), remaining `wave64` / BVH passes, and RDNA 1 / lower-VRAM validation.
 
-## Forking and archived status
+## Forking and legacy status
 
-This repository is **frozen and read-only** — new issues, PRs, and support requests are no longer monitored. If you fork DeVIant (under **GPL-3.0-or-later**), the final verified workspace gates (`c79f6ef` + `HANDOFF.md`) can be reproduced with:
+This repository is **Legacy / read-only** — active development has moved to **[deVIant-2](https://github.com/DanShag/deVIant-2)**, and new issues, PRs, and support requests here are no longer monitored. If you still want to build or fork this legacy `VIctory`-based snapshot (under **GPL-3.0-or-later**), the final verified workspace gates (`c79f6ef` + `HANDOFF.md`) can be reproduced with:
 
 ```powershell
 cargo build --locked --profile diag -p victory --features diagnostics
